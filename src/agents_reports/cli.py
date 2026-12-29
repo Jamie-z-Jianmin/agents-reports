@@ -182,7 +182,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_seal.add_argument("--force", action="store_true")
     p_seal.add_argument("--reports-dir", default="")
 
-    p_re = sub.add_parser("reopen", help="Reopen a sealed bundle back to reviewing")
+    p_void = sub.add_parser("void", help="Mark bundle voided (keeps all disk files and open comments)")
+    p_void.add_argument("bundle_id")
+    p_void.add_argument("--reason", default="")
+    p_void.add_argument("--reports-dir", default="")
+
+    p_re = sub.add_parser("reopen", help="Reopen a sealed or voided bundle back to reviewing")
     p_re.add_argument("bundle_id")
     p_re.add_argument("--reports-dir", default="")
 
@@ -274,12 +279,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         return rc
 
-    if args.cmd in ("seal", "reopen"):
+    if args.cmd in ("seal", "void", "reopen"):
+        status_map = {"seal": "sealed", "void": "voided", "reopen": "reviewing"}
         rc, res = cmd_seal_reopen(
             bundle_id=args.bundle_id,
-            target_status="sealed" if args.cmd == "seal" else "reviewing",
+            target_status=status_map[args.cmd],
             paths=paths,
             promoted_to=getattr(args, "promoted_to", ""),
+            reason=getattr(args, "reason", ""),
             force=getattr(args, "force", False),
         )
         if rc != 0:

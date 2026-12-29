@@ -238,8 +238,10 @@
     btnLightboxZoom: document.getElementById("btn-lightbox-zoom"),
     btnToggleMarkMode: document.getElementById("btn-toggle-mark-mode"),
     btnLgtm: document.getElementById("btn-lgtm"),
+    btnVoid: document.getElementById("btn-void"),
     rsReviewing: document.getElementById("rs-reviewing"),
     rsSealed: document.getElementById("rs-sealed"),
+    rsVoided: document.getElementById("rs-voided"),
     selPopover: document.getElementById("sel-popover"),
     btnSelMark: document.getElementById("btn-sel-mark"),
     btnSelComment: document.getElementById("btn-sel-comment"),
@@ -567,7 +569,7 @@
       const n = countOpen(blk);
       return `<button type="button" class="anchor-trigger ${n ? "has-open" : ""}" data-anchor-block="${esc(blk)}">${n ? `${n} open` : "+ Comment"}</button>`;
     };
-    const stTxt = state.status === "sealed" ? "Sealed" : "In Review";
+    const stTxt = state.status === "sealed" ? "Sealed" : (state.status === "voided" ? "Voided" : "In Review");
     const tsFmt = fmtDateTime(vObj.created_at);
 
     let html = `
@@ -653,9 +655,12 @@
     if (opts.some((o) => o.id === prevVal)) el.composerBlock.value = prevVal;
 
     const isSealed = state.status === "sealed";
-    if (el.rsReviewing) el.rsReviewing.checked = !isSealed;
+    const isVoided = state.status === "voided";
+    if (el.rsReviewing) el.rsReviewing.checked = !isSealed && !isVoided;
     if (el.rsSealed) el.rsSealed.checked = isSealed;
-    if (el.btnLgtm) el.btnLgtm.style.display = isSealed ? "none" : "";
+    if (el.rsVoided) el.rsVoided.checked = isVoided;
+    if (el.btnLgtm) el.btnLgtm.style.display = (isSealed || isVoided) ? "none" : "";
+    if (el.btnVoid) el.btnVoid.style.display = isVoided ? "none" : "";
     el.guardLine.textContent = vObj.abridgement_warning
       ? `[WARN] Body has ${vObj.prose_chars} chars (below 500-char anti-abridgement threshold)`
       : `Anti-abridgement check passed: ${vObj.prose_chars} chars`;
@@ -914,7 +919,7 @@
         const stat = g.open_comments ? `${g.bundles.length} reports · ${g.open_comments} open` : `${g.bundles.length} reports`;
         const items = g.bundles.map((b) => {
           const isCur = b.bundle_id === BUNDLE_ID;
-          const st = b.status === "sealed" ? "Sealed" : (b.open_comments ? `${b.open_comments} open` : "In Review");
+          const st = b.status === "sealed" ? "Sealed" : (b.status === "voided" ? "Voided" : (b.open_comments ? `${b.open_comments} open` : "In Review"));
           return `<a class="bundle-item" href="../../${esc(b.bundle_id)}/view.html" aria-current="${isCur ? "true" : "false"}">
             <span class="bundle-item-title">${esc(b.title)}</span>
             <span class="bundle-item-meta"><span class="status-dot ${esc(b.status)}"></span><span>v${b.latest}</span><span>${st}</span></span>
@@ -1400,20 +1405,44 @@
     if (openComments().length > 0) { setRailOpen(true, false); showToast(`${openComments().length} open comments remain before LGTM`); return; }
     state.status = "sealed"; saveDraft(decisionEuids); renderAll(); await saveAndCopy();
   };
+  const runOneClickVoid = async () => {
+    const draftNote = (el.composerText && el.composerText.value || "").trim();
+    if (draftNote) {
+      const uid = mkUid(REVIEWER), euid = mkUid(REVIEWER), sid = "#" + (state.owner_seq++);
+      const finalNote = draftNote.startsWith("[Void") ? draftNote : `[Void Note] ${draftNote}`;
+      state.comments.push({
+        short_id: sid, uid, block_id: (el.composerBlock && el.composerBlock.value) || "blk-tldr",
+        version: META.latest, author: REVIEWER, assignee: (el.composerAssignee && el.composerAssignee.value) || "agent",
+        ...(state.pendingQuote ? { quote: state.pendingQuote } : {}),
+        ...(state.pendingAttachments.length ? { attachments: state.pendingAttachments.slice() } : {}),
+        events: [{ event_uid: euid, ts: nowIso(), state: "waiting", actor: REVIEWER, note: finalNote }]
+      });
+      state.pendingEventUids.push(uid, euid);
+      el.composerText.value = "";
+      setComposerQuote("");
+      state.pendingAttachments = [];
+      renderComposerAttachments();
+      try { localStorage.removeItem(COMPOSER_DRAFT_KEY); } catch (_) {}
+    }
+    state.status = "voided"; saveDraft(decisionEuids); renderAll(); await saveAndCopy();
+  };
   if (el.btnLgtm) el.btnLgtm.addEventListener("click", runOneClickLgtm);
+  if (el.btnVoid) el.btnVoid.addEventListener("click", runOneClickVoid);
   const rsCtrl = document.getElementById("report-status-control");
   if (rsCtrl) rsCtrl.addEventListener("change", (e) => {
     if (e.target.name !== "reportStatus") return;
-    const next = e.target.value === "sealed" ? "sealed" : "reviewing";
+    const next = e.target.value === "sealed" ? "sealed" : (e.target.value === "voided" ? "voided" : "reviewing");
     if (next === "sealed" && openComments().length > 0) {
-      if (el.rsReviewing) el.rsReviewing.checked = true;
+      if (el.rsReviewing) el.rsReviewing.checked = state.status !== "voided";
+      if (el.rsVoided) el.rsVoided.checked = state.status === "voided";
       showToast(`${openComments().length} open comments remain before sealing`);
       return;
     }
     state.status = next;
     saveDraft(decisionEuids);
     renderAll();
-    showToast(next === "sealed" ? "Status set to Sealed" : "Status set to In Review");
+    const lbl = next === "sealed" ? "Sealed" : (next === "voided" ? "Voided (files & notes preserved)" : "In Review");
+    showToast(`Status set to ${lbl}`);
   });
 
   document.getElementById("btn-open-inspector").addEventListener("click", () => { renderInspector(); el.inspector.showModal(); });

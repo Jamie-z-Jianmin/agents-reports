@@ -353,6 +353,22 @@ def test_patch_traversal_quarantine_idempotent_ingest_and_seal_reopen(tmp_path: 
     rc_reopen, _ = compiler.cmd_seal_reopen(bundle_id=bid, target_status="reviewing", paths=paths)
     assert rc_reopen == 0
 
+    # Void succeeds even while open comments exist, preserves all disk files, and exposes void_reason
+    rc_void, void_res = compiler.cmd_seal_reopen(
+        bundle_id=bid, target_status="voided", paths=paths, reason="Dropped in favor of simpler plan"
+    )
+    assert rc_void == 0 and void_res["status"] == "voided"
+    bdir = reports_dir / bid
+    assert (bdir / "v1" / "report.md").is_file()
+    assert (bdir / "comments.json").is_file()
+    assert 'id="rs-voided"' in (bdir / "view.html").read_text(encoding="utf-8")
+    assert 'id="btn-void"' in (bdir / "view.html").read_text(encoding="utf-8")
+    assert "Voided" in (reports_dir / "index.html").read_text(encoding="utf-8")
+    rc_ins2, ins2 = compiler.cmd_inspect(bundle_id=bid, paths=paths)
+    assert rc_ins2 == 0 and ins2["status"] == "voided"
+    assert ins2.get("void_reason") == "Dropped in favor of simpler plan"
+    assert len(ins2["open_comments"]) == 1
+
 
 def test_cli_init_publish_rebuild_index(tmp_path: Path) -> None:
     reports_dir = tmp_path / "cli_reports"
@@ -360,5 +376,7 @@ def test_cli_init_publish_rebuild_index(tmp_path: Path) -> None:
     md_p = reports_dir / "cli-proj" / "2026-12-29_smoke" / "v1" / "report.md"
     assert md_p.is_file()
     assert cli_main(["publish", str(md_p), "--reports-dir", str(reports_dir), "--no-ingest"]) == 0
+    assert cli_main(["void", "cli-proj/2026-12-29_smoke", "--reason", "CLI void check", "--reports-dir", str(reports_dir)]) == 0
+    assert cli_main(["reopen", "cli-proj/2026-12-29_smoke", "--reports-dir", str(reports_dir)]) == 0
     assert cli_main(["rebuild-index", "--reports-dir", str(reports_dir), "--demo"]) == 0
     assert (reports_dir / "index.html").is_file()

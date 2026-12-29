@@ -33,7 +33,7 @@
     mdDocs: Array.isArray(window.__AR_RECENT_MD__) ? window.__AR_RECENT_MD__ : []
   };
   const sessOf = (b) => b.active_session || { agent: "agent", session_id: "unbound", session_short: "main", session_title: "Unbound session", resume_cmd: "" };
-  const isActiveReport = (b) => b.status !== "sealed";
+  const isActiveReport = (b) => b.status !== "sealed" && b.status !== "voided";
 
   async function refreshRecentMdDocs() {
     if (!HAS_MD_BRIDGE || typeof MD_BRIDGE.recent !== "function") return;
@@ -97,8 +97,9 @@
   function scopedBundles() {
     const all = CAT.bundles || [];
     const sc = st.scope;
-    // Sealed reports are strictly isolated to the Sealed view
+    // Sealed and Voided reports are strictly isolated to their dedicated views
     if (sc.type === "sealed") return all.filter((b) => b.status === "sealed");
+    if (sc.type === "voided") return all.filter((b) => b.status === "voided");
     const active = all.filter(isActiveReport);
     if (sc.type === "reviewing") return active;
     if (sc.type === "agent") return active.filter((b) => aLbl(sessOf(b).agent).toLowerCase() === sc.value);
@@ -119,17 +120,22 @@
     const sc = st.scope;
     if (sc.type === "reviewing") return "In Review";
     if (sc.type === "sealed") return "Sealed";
+    if (sc.type === "voided") return "Voided";
     if (sc.type === "agent") return sc.value;
     if (sc.type === "project") return sc.value;
     return "All Active";
   }
 
+  function statusBadgeHtml(b) {
+    if (b.status === "sealed") return `<span class="state-label sealed">Sealed</span>`;
+    if (b.status === "voided") return `<span class="state-label voided">Voided</span>`;
+    return `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} open` : "In Review"}</span>`;
+  }
+
   function cardHtml(b) {
     const s = sessOf(b);
-    const isRev = b.status !== "sealed";
-    const badge = isRev
-      ? `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} open` : "In Review"}</span>`
-      : `<span class="state-label sealed">Sealed</span>`;
+    const isRev = isActiveReport(b);
+    const badge = statusBadgeHtml(b);
     const ts = fmtDateTime(b.updated_at || b.date);
     return `<a class="shelf-card" href="${esc(b.view_href)}">
       <div class="shelf-card-top">${isRev ? badge : ""}<span class="meta-chip">#${esc(s.session_short || "main")}</span><span class="meta-chip">v${b.latest}</span>${!isRev ? badge : ""}</div>
@@ -141,10 +147,8 @@
 
   function listRowHtml(b) {
     const s = sessOf(b);
-    const isRev = b.status !== "sealed";
-    const badge = isRev
-      ? `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} open` : "In Review"}</span>`
-      : `<span class="state-label sealed">Sealed</span>`;
+    const isRev = isActiveReport(b);
+    const badge = statusBadgeHtml(b);
     const ts = fmtDateTime(b.updated_at || b.date);
     return `<a class="shelf-list-row" href="${esc(b.view_href)}">
       <div class="shelf-list-main">
@@ -172,7 +176,8 @@
     const all = CAT.bundles || [];
     const active = all.filter(isActiveReport);
     const revN = active.length;
-    const sealN = all.length - revN;
+    const sealN = all.filter((b) => b.status === "sealed").length;
+    const voidN = all.filter((b) => b.status === "voided").length;
     const topPill = document.getElementById("top-review-pill");
     if (topPill) {
       if (revN > 0) { topPill.textContent = `${revN} in review`; topPill.style.display = ""; }
@@ -184,7 +189,8 @@
     document.getElementById("nav-view-list").innerHTML = [
       { t: "all", lbl: "All Active", n: revN },
       { t: "reviewing", lbl: "In Review", n: revN },
-      { t: "sealed", lbl: "Sealed", n: sealN }
+      { t: "sealed", lbl: "Sealed", n: sealN },
+      { t: "voided", lbl: "Voided", n: voidN }
     ].map((x) => `
       <button type="button" class="nav-pill ${isAct(x.t) ? "is-active" : ""}" data-scope-type="${x.t}" data-scope-val="">
         <span class="nav-pill-left"><span>${x.lbl}</span></span>
@@ -268,10 +274,11 @@
       ? all.filter((b) => b.project === sc.value)
       : (sc.type === "agent" ? all.filter((b) => aLbl(sessOf(b).agent).toLowerCase() === sc.value) : all);
     const revN = statPool.filter(isActiveReport).length;
-    const sealN = statPool.length - revN;
-    const pct = statPool.length ? Math.round((sealN / statPool.length) * 100) : 100;
+    const sealN = statPool.filter((b) => b.status === "sealed").length;
+    const nonVoid = statPool.filter((b) => b.status !== "voided");
+    const pct = nonVoid.length ? Math.round((sealN / nonVoid.length) * 100) : 100;
     const scopeTag = (sc.type === "project" || sc.type === "agent") ? ` · ${scopeLabel()}` : "";
-    const sessHeading = sc.type === "sealed" ? "Sealed Sessions" : `Active Sessions${scopeTag}`;
+    const sessHeading = sc.type === "sealed" ? "Sealed Sessions" : (sc.type === "voided" ? "Voided Sessions" : `Active Sessions${scopeTag}`);
 
     const sessMap = new Map();
     for (const b of pool) {
@@ -301,13 +308,13 @@
     </div>`).join("");
 
     const projStats = new Map();
-    for (const b of statPool) {
+    for (const b of nonVoid) {
       const cur = projStats.get(b.project) || { total: 0, sealed: 0 };
       cur.total++; if (b.status === "sealed") cur.sealed++;
       projStats.set(b.project, cur);
     }
     const barRows = [
-      `<div class="viz-bar-row"><span class="viz-bar-label">${scopeTag ? `${esc(scopeLabel())} (${statPool.length})` : `All Reports (${statPool.length})`}</span><div class="viz-bar-track"><div class="viz-bar-fill" style="width:${pct}%;"></div></div><span class="viz-bar-val">${pct}%</span></div>`,
+      `<div class="viz-bar-row"><span class="viz-bar-label">${scopeTag ? `${esc(scopeLabel())} (${nonVoid.length})` : `Active &amp; Sealed (${nonVoid.length})`}</span><div class="viz-bar-track"><div class="viz-bar-fill" style="width:${pct}%;"></div></div><span class="viz-bar-val">${pct}%</span></div>`,
       ...(projStats.size > 1 ? Array.from(projStats.entries()).slice(0, 3).map(([p, c]) => {
         const pp = Math.round((c.sealed / c.total) * 100);
         return `<div class="viz-bar-row"><span class="viz-bar-label">${esc(p)}</span><div class="viz-bar-track"><div class="viz-bar-fill neutral" style="width:${pp}%;"></div></div><span class="viz-bar-val">${pp}%</span></div>`;
@@ -378,7 +385,7 @@
     }
 
     const scopeSlot = document.getElementById("shelf-scope-slot");
-    if (st.scope.type === "project" || st.scope.type === "agent" || st.scope.type === "sealed") {
+    if (st.scope.type === "project" || st.scope.type === "agent" || st.scope.type === "sealed" || st.scope.type === "voided") {
       const pool = scopedBundles();
       scopeSlot.innerHTML = `<div class="scope-bar">
         <div class="scope-title"><span>${esc(scopeLabel())}</span><span class="meta-chip">${pool.length}</span></div>
@@ -390,7 +397,7 @@
     const list = filteredBundles();
     const heroSlot = document.getElementById("shelf-hero-slot");
     const topRev = list.find(isActiveReport);
-    if (topRev && !st.q.trim() && st.scope.type !== "sealed") {
+    if (topRev && !st.q.trim() && st.scope.type !== "sealed" && st.scope.type !== "voided") {
       const s = sessOf(topRev);
       heroSlot.innerHTML = `<section class="hero-card">
         <div style="min-width:0;">
@@ -407,13 +414,17 @@
     const slot = document.getElementById("shelf-board-slot");
     if (!list.length) {
       const totalSealed = (CAT.bundles || []).filter((b) => b.status === "sealed").length;
-      if (!st.q.trim() && st.scope.type !== "sealed" && totalSealed > 0) {
+      const totalVoided = (CAT.bundles || []).filter((b) => b.status === "voided").length;
+      if (!st.q.trim() && st.scope.type !== "sealed" && st.scope.type !== "voided" && (totalSealed > 0 || totalVoided > 0)) {
         slot.innerHTML = `<div class="bento-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
           <div>
             <div class="hero-title" style="font-size:1rem;">All active reviews are clear</div>
-            <p class="decision-note">Sealed reports are isolated in the Sealed view (${totalSealed} archived).</p>
+            <p class="decision-note">Sealed and voided reports are isolated in their sidebar views (${totalSealed} sealed${totalVoided ? ` · ${totalVoided} voided` : ""}).</p>
           </div>
-          <button type="button" class="btn-quiet" data-jump-sealed="1">View Sealed (${totalSealed})</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${totalSealed > 0 ? `<button type="button" class="btn-quiet" data-jump-sealed="1">View Sealed (${totalSealed})</button>` : ""}
+            ${totalVoided > 0 ? `<button type="button" class="btn-quiet" data-jump-voided="1">View Voided (${totalVoided})</button>` : ""}
+          </div>
         </div>`;
       } else {
         slot.innerHTML = `<div class="bento-card"><p class="decision-note">No matching reports found.</p></div>`;
@@ -493,6 +504,10 @@
     }
     if (e.target.closest("[data-jump-sealed]")) {
       st.scope = { type: "sealed", value: "" };
+      renderAll();
+    }
+    if (e.target.closest("[data-jump-voided]")) {
+      st.scope = { type: "voided", value: "" };
       renderAll();
     }
   });

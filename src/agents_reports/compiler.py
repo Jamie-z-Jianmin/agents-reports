@@ -949,12 +949,18 @@ def ingest_downloads_patches(
         merged, _added = merge_comments_patch(base, payload)
         atomic_write_json(bdir / "comments.json", merged)
 
-        if payload.get("status") in ("reviewing", "sealed"):
+        if payload.get("status") in ("reviewing", "sealed", "voided"):
             meta_p = bdir / "meta.json"
             try:
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                changed = False
                 if meta.get("status") != payload["status"]:
                     meta["status"] = payload["status"]
+                    changed = True
+                if payload.get("status") == "voided" and payload.get("void_reason"):
+                    meta["void_reason"] = str(payload["void_reason"]).strip()
+                    changed = True
+                if changed:
                     atomic_write_json(meta_p, meta)
             except Exception:
                 pass
@@ -1267,11 +1273,13 @@ def render_bundle_view_html(
           <div class="segmented" role="radiogroup" id="report-status-control" aria-label="Report status">
             <input type="radio" name="reportStatus" id="rs-reviewing" value="reviewing"><label for="rs-reviewing">In Review</label>
             <input type="radio" name="reportStatus" id="rs-sealed" value="sealed"><label for="rs-sealed">Sealed</label>
+            <input type="radio" name="reportStatus" id="rs-voided" value="voided"><label for="rs-voided">Voided</label>
           </div>
         </div>
         <div class="rail-actions-bar">
           <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;">Load New</button>
           <button type="button" class="btn-quiet" id="btn-lgtm" title="Seal and approve when zero open comments remain">LGTM Seal</button>
+          <button type="button" class="btn-quiet is-danger" id="btn-void" title="Mark proposal voided (preserves disk files and open comments) and notify session">Void</button>
           <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;">Save Only</button>
           <button type="button" class="btn-primary" id="btn-capsule-save-copy">Export Patch &amp; Copy</button>
         </div>
@@ -2065,7 +2073,7 @@ def cmd_inspect(
                     item["attachments"] = abs_atts
             open_items.append(item)
 
-    return 0, {
+    out: Dict[str, Any] = {
         "bundle_id": bundle_id,
         "status": meta.get("status"),
         "latest": meta.get("latest"),
@@ -2074,6 +2082,9 @@ def cmd_inspect(
         "open_comments": open_items,
         "ingest": ingest_res,
     }
+    if meta.get("void_reason"):
+        out["void_reason"] = meta.get("void_reason")
+    return 0, out
 
 
 def cmd_seal_reopen(
@@ -2082,6 +2093,7 @@ def cmd_seal_reopen(
     target_status: str,
     paths: Dict[str, Any],
     promoted_to: str = "",
+    reason: str = "",
     force: bool = False,
 ) -> Tuple[int, Dict[str, Any]]:
     bdir = validate_bundle_id(bundle_id, paths["reports_root"])
@@ -2100,6 +2112,8 @@ def cmd_seal_reopen(
     meta["status"] = target_status
     if target_status == "sealed" and promoted_to:
         meta["promoted_to"] = promoted_to
+    if target_status == "voided" and reason:
+        meta["void_reason"] = reason.strip()
     atomic_write_json(bdir / "meta.json", meta)
     view_html, _ = render_bundle_view_html(bdir, meta, comments_obj, qlmd_bin=paths.get("qlmd_bin"))
     atomic_write_text(bdir / "view.html", view_html)

@@ -1063,9 +1063,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
                 meta_p = bdir / "meta.json"
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                if patch.get("status") in ("reviewing", "sealed") and meta.get("status") != patch["status"]:
-                    meta["status"] = patch["status"]
-                    atomic_write_json(meta_p, meta)
+                if patch.get("status") in ("reviewing", "sealed", "voided"):
+                    changed = False
+                    if meta.get("status") != patch["status"]:
+                        meta["status"] = patch["status"]
+                        changed = True
+                    if patch.get("status") == "voided" and patch.get("void_reason"):
+                        meta["void_reason"] = str(patch["void_reason"]).strip()
+                        changed = True
+                    if changed:
+                        atomic_write_json(meta_p, meta)
 
                 paths = get_paths(
                     reports_dir=str(self.server.reports_root),
