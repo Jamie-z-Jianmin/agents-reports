@@ -1278,14 +1278,12 @@ def render_bundle_view_html(
         </div>
         <div class="rail-actions-bar">
           <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;">Load New</button>
-          <button type="button" class="btn-quiet" id="btn-lgtm" title="Seal and approve when zero open comments remain">LGTM Seal</button>
-          <button type="button" class="btn-quiet is-danger" id="btn-void" title="Mark proposal voided (preserves disk files and open comments) and notify session">Void</button>
           <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;">Save Only</button>
           <button type="button" class="btn-primary" id="btn-capsule-save-copy">Export Patch &amp; Copy</button>
         </div>
       </form>
       <div class="kbd-hint-bar">
-        <span><kbd>J</kbd>/<kbd>K</kbd> sections · <kbd>C</kbd> rail · <kbd>M</kbd> mark</span>
+        <span><kbd>J</kbd>/<kbd>K</kbd> nav · <kbd>C</kbd> rail · <kbd>M</kbd> mark</span>
         <span id="kbd-submit-hint"><kbd>Cmd+Shift+C</kbd> submit</span>
       </div>
     </aside>

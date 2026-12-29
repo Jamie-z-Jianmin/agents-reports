@@ -694,16 +694,15 @@
   .rail-status-lbl { font-size: 0.75rem; font-weight: 500; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0; }
   .rail-status-row .segmented { flex-shrink: 0; }
   .rail-status-row .segmented label { font-size: 0.75rem; padding: 4px 10px; white-space: nowrap; }
-  .rail-actions-bar { display: flex; align-items: center; gap: 8px; padding-top: 4px; flex-wrap: wrap; }
-  .rail-actions-bar .btn-primary { flex: 1 1 auto; text-align: center; padding: 8px 12px; font-size: var(--text-xs); }
-  .btn-quiet.is-danger:hover {
-    color: var(--status-danger-fg);
-    border-color: color-mix(in srgb, var(--status-danger-fg) 42%, transparent);
-    background: var(--status-danger-bg);
-  }
+  .rail-actions-bar { display: flex; align-items: center; gap: 8px; padding-top: 4px; flex-wrap: nowrap; }
+  .rail-actions-bar .btn-quiet { flex: 0 0 auto; white-space: nowrap; font-size: 0.78rem; padding: 8px 12px; }
+  .rail-actions-bar .btn-primary { flex: 1 1 auto; text-align: center; padding: 8px 12px; font-size: 0.78rem; white-space: nowrap; }
+  .btn-primary.is-void-action { background: var(--status-danger-fg); color: var(--pin-fg); }
+  .btn-primary.is-void-action:hover { filter: brightness(0.92); }
   .kbd-hint-bar {
-    flex-shrink: 0; padding: 6px 14px 8px; font-size: 0.72rem; color: var(--text-muted);
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    flex-shrink: 0; padding: 6px 14px 8px; font-size: 0.6875rem; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    flex-wrap: nowrap; white-space: nowrap; overflow: hidden;
   }
 
   /* ===== Native Dialogs, Lightbox & Highlighter Marks ===== */

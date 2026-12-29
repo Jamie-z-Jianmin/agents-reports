@@ -237,8 +237,6 @@
     btnFontInc: document.getElementById("btn-font-inc"),
     btnLightboxZoom: document.getElementById("btn-lightbox-zoom"),
     btnToggleMarkMode: document.getElementById("btn-toggle-mark-mode"),
-    btnLgtm: document.getElementById("btn-lgtm"),
-    btnVoid: document.getElementById("btn-void"),
     rsReviewing: document.getElementById("rs-reviewing"),
     rsSealed: document.getElementById("rs-sealed"),
     rsVoided: document.getElementById("rs-voided"),
@@ -418,7 +416,7 @@
   }
 
   async function submitViaBridge(dispatch) {
-    const origPrimary = el.btnSubmit.textContent;
+    flushVoidDraftNote();
     el.btnSubmit.disabled = true;
     el.btnSaveOnly.disabled = true;
     if (dispatch) el.btnSubmit.textContent = "Submitting...";
@@ -452,12 +450,50 @@
     } finally {
       el.btnSubmit.disabled = false;
       el.btnSaveOnly.disabled = false;
-      el.btnSubmit.textContent = origPrimary;
+      syncSubmitButtonLabel();
     }
+  }
+
+  function syncSubmitButtonLabel() {
+    if (!el.btnSubmit) return;
+    const isVoid = state.status === "voided";
+    const isSeal = state.status === "sealed";
+    if (DEMO_MODE) {
+      el.btnSubmit.textContent = isVoid ? "Preview Void Payload" : (isSeal ? "Preview Seal Payload" : "Preview Payload");
+    } else if (IS_BRIDGE) {
+      el.btnSubmit.textContent = isVoid ? "Void & Notify" : (isSeal ? "Seal & Notify" : "Submit & Notify");
+    } else {
+      el.btnSubmit.textContent = isVoid ? "Export Void Patch" : (isSeal ? "Export Seal Patch" : "Export Patch & Copy");
+    }
+    el.btnSubmit.classList.toggle("is-void-action", isVoid);
+  }
+
+  function flushVoidDraftNote() {
+    if (state.status !== "voided") return;
+    const draftNote = (el.composerText && el.composerText.value || "").trim();
+    if (!draftNote) return;
+    const uid = mkUid(REVIEWER), euid = mkUid(REVIEWER), sid = "#" + (state.owner_seq++);
+    const finalNote = draftNote.startsWith("[Void") ? draftNote : `[Void Note] ${draftNote}`;
+    state.comments.push({
+      short_id: sid, uid, block_id: (el.composerBlock && el.composerBlock.value) || "blk-tldr",
+      version: META.latest, author: REVIEWER, assignee: (el.composerAssignee && el.composerAssignee.value) || "agent",
+      ...(state.pendingQuote ? { quote: state.pendingQuote } : {}),
+      ...(state.pendingAttachments.length ? { attachments: state.pendingAttachments.slice() } : {}),
+      events: [{ event_uid: euid, ts: nowIso(), state: "waiting", actor: REVIEWER, note: finalNote }]
+    });
+    state.pendingEventUids.push(uid, euid);
+    el.composerText.value = "";
+    setComposerQuote("");
+    state.pendingAttachments = [];
+    renderComposerAttachments();
+    try { localStorage.removeItem(COMPOSER_DRAFT_KEY); } catch (_) {}
+    saveDraft(decisionEuids);
+    renderAll();
   }
 
   async function saveAndCopy() {
     if (DEMO_MODE) {
+      flushVoidDraftNote();
       saveDraft(decisionEuids);
       state.payloadTab = "patch";
       const ptPatch = document.getElementById("pt-patch");
@@ -468,6 +504,7 @@
       return;
     }
     if (IS_BRIDGE) { await submitViaBridge(true); return; }
+    flushVoidDraftNote();
     saveDraft(decisionEuids);
     const fn = downloadPatch();
     const cmd = buildShortCmd();
@@ -659,8 +696,7 @@
     if (el.rsReviewing) el.rsReviewing.checked = !isSealed && !isVoided;
     if (el.rsSealed) el.rsSealed.checked = isSealed;
     if (el.rsVoided) el.rsVoided.checked = isVoided;
-    if (el.btnLgtm) el.btnLgtm.style.display = (isSealed || isVoided) ? "none" : "";
-    if (el.btnVoid) el.btnVoid.style.display = isVoided ? "none" : "";
+    syncSubmitButtonLabel();
     el.guardLine.textContent = vObj.abridgement_warning
       ? `[WARN] Body has ${vObj.prose_chars} chars (below 500-char anti-abridgement threshold)`
       : `Anti-abridgement check passed: ${vObj.prose_chars} chars`;
@@ -1401,33 +1437,6 @@
   el.btnSubmit.addEventListener("click", saveAndCopy);
   el.btnSaveOnly.addEventListener("click", () => submitViaBridge(false));
   el.btnReload.addEventListener("click", () => location.reload());
-  const runOneClickLgtm = async () => {
-    if (openComments().length > 0) { setRailOpen(true, false); showToast(`${openComments().length} open comments remain before LGTM`); return; }
-    state.status = "sealed"; saveDraft(decisionEuids); renderAll(); await saveAndCopy();
-  };
-  const runOneClickVoid = async () => {
-    const draftNote = (el.composerText && el.composerText.value || "").trim();
-    if (draftNote) {
-      const uid = mkUid(REVIEWER), euid = mkUid(REVIEWER), sid = "#" + (state.owner_seq++);
-      const finalNote = draftNote.startsWith("[Void") ? draftNote : `[Void Note] ${draftNote}`;
-      state.comments.push({
-        short_id: sid, uid, block_id: (el.composerBlock && el.composerBlock.value) || "blk-tldr",
-        version: META.latest, author: REVIEWER, assignee: (el.composerAssignee && el.composerAssignee.value) || "agent",
-        ...(state.pendingQuote ? { quote: state.pendingQuote } : {}),
-        ...(state.pendingAttachments.length ? { attachments: state.pendingAttachments.slice() } : {}),
-        events: [{ event_uid: euid, ts: nowIso(), state: "waiting", actor: REVIEWER, note: finalNote }]
-      });
-      state.pendingEventUids.push(uid, euid);
-      el.composerText.value = "";
-      setComposerQuote("");
-      state.pendingAttachments = [];
-      renderComposerAttachments();
-      try { localStorage.removeItem(COMPOSER_DRAFT_KEY); } catch (_) {}
-    }
-    state.status = "voided"; saveDraft(decisionEuids); renderAll(); await saveAndCopy();
-  };
-  if (el.btnLgtm) el.btnLgtm.addEventListener("click", runOneClickLgtm);
-  if (el.btnVoid) el.btnVoid.addEventListener("click", runOneClickVoid);
   const rsCtrl = document.getElementById("report-status-control");
   if (rsCtrl) rsCtrl.addEventListener("change", (e) => {
     if (e.target.name !== "reportStatus") return;

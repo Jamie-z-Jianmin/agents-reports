@@ -361,8 +361,12 @@ def test_patch_traversal_quarantine_idempotent_ingest_and_seal_reopen(tmp_path: 
     bdir = reports_dir / bid
     assert (bdir / "v1" / "report.md").is_file()
     assert (bdir / "comments.json").is_file()
-    assert 'id="rs-voided"' in (bdir / "view.html").read_text(encoding="utf-8")
-    assert 'id="btn-void"' in (bdir / "view.html").read_text(encoding="utf-8")
+    view_txt = (bdir / "view.html").read_text(encoding="utf-8")
+    assert 'id="rs-reviewing"' in view_txt
+    assert 'id="rs-sealed"' in view_txt
+    assert 'id="rs-voided"' in view_txt
+    assert 'id="btn-lgtm"' not in view_txt
+    assert 'id="btn-void"' not in view_txt
     assert "Voided" in (reports_dir / "index.html").read_text(encoding="utf-8")
     rc_ins2, ins2 = compiler.cmd_inspect(bundle_id=bid, paths=paths)
     assert rc_ins2 == 0 and ins2["status"] == "voided"

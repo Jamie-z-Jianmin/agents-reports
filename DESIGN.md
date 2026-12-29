@@ -64,7 +64,7 @@ All three surfaces share an identical three-zone architecture: edge-flush left n
 
 ## 4. Shelf Navigation Rules
 
-- **Strict Sealed & Voided Isolation**: selecting `All Active`, `In Review`, an Agent filter, or a Project filter never mixes sealed or voided reports into active work; sealed and voided history are visible only when `Sealed` or `Voided` is selected. The right review rail provides a 3-state control (`In Review | Sealed | Voided`) and one-click `Void` (allowed even with open comments while preserving all disk files).
+- **Strict Sealed & Voided Isolation**: selecting `All Active`, `In Review`, an Agent filter, or a Project filter never mixes sealed or voided reports into active work; sealed and voided history are visible only when `Sealed` or `Voided` is selected. The right review rail provides a single 3-state control (`In Review | Sealed | Voided`) with zero duplicate buttons and a single-row status-aware primary action bar (`Void` allowed even with open comments while preserving all disk files).
 - **Single Active Pill**: across Views, Documents, Agents, and Projects in the left sidebar, exactly one navigation pill is highlighted at any time.
 - **Progressive Bridge Enhancement**: local Markdown viewer controls appear automatically when served over `agents-reports serve` and stay hidden in static `file://` or demo deployments.
 
