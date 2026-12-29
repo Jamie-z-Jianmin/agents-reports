@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agents-reports"
+version = "0.1.0"
+description = "Local-first versioned review workbench and Markdown viewer for AI coding agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Jamie-z-Jianmin" }
+]
+keywords = ["ai-agents", "markdown", "review", "local-first", "html", "workbench"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Documentation",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "markdown-it-py>=3.0",
+  "mdit-py-plugins>=0.4",
+  "linkify-it-py>=2.0",
+  "Pygments>=2.17",
+  "nh3>=0.2.18",
+]
+
+[project.optional-dependencies]
+thumbnails = [
+  "Pillow>=10.0",
+]
+dev = [
+  "pytest>=8.0",
+  "Pillow>=10.0",
+]
+
+[project.scripts]
+agents-reports = "agents_reports.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Jamie-z-Jianmin/agents-reports"
+Documentation = "https://jamie-z-jianmin.github.io/agents-reports/"
+Repository = "https://github.com/Jamie-z-Jianmin/agents-reports"
+Issues = "https://github.com/Jamie-z-Jianmin/agents-reports/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agents_reports = ["assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

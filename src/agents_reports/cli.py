@@ -1,0 +1,304 @@
+"""Command-line interface for Agents Reports."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import List, Optional
+
+from agents_reports import __version__
+from agents_reports.bridge import DEFAULT_HOST, DEFAULT_PORT, run_server
+from agents_reports.compiler import (
+    atomic_write_text,
+    cmd_init,
+    cmd_inspect,
+    cmd_publish,
+    cmd_seal_reopen,
+    get_cache_dir,
+    get_paths,
+    rebuild_global_shelf,
+)
+from agents_reports.hooks import parse_hook_command
+
+MERMAID_VERSION = "11.4.1"
+MERMAID_CDN_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.min.js"
+# Pinned SHA-256 of mermaid@11.4.1/dist/mermaid.min.js (verified on download)
+MERMAID_SHA256 = "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
+
+
+def _cmd_fetch_mermaid(args: argparse.Namespace) -> int:
+    cache_dir = get_cache_dir(args.cache_dir)
+    dest = cache_dir / "mermaid.min.js"
+    expected_sha = (args.sha256 or MERMAID_SHA256).strip().lower()
+    if dest.is_file() and not args.force:
+        actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
+        if not expected_sha or actual == expected_sha:
+            print(json.dumps({"ok": True, "cached": True, "path": str(dest), "sha256": actual}))
+            return 0
+
+    url = args.url or MERMAID_CDN_URL
+    req = urllib.request.Request(url, headers={"User-Agent": f"agents-reports/{__version__}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read()
+    except Exception as exc:
+        sys.stderr.write(f"Error downloading Mermaid JS from {url}: {exc}\n")
+        return 1
+
+    actual = hashlib.sha256(data).hexdigest().lower()
+    if expected_sha and actual != expected_sha:
+        sys.stderr.write(
+            f"Error: SHA-256 mismatch for Mermaid JS!\n"
+            f"  expected: {expected_sha}\n"
+            f"  actual:   {actual}\n"
+        )
+        return 2
+
+    atomic_write_text(dest, data.decode("utf-8"), mode=0o644)
+    print(json.dumps({"ok": True, "cached": False, "path": str(dest), "bytes": len(data), "sha256": actual}))
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.on_submit:
+        try:
+            parse_hook_command(args.on_submit)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+
+    reports_root = Path(
+        args.reports_dir or os.environ.get("AR_REPORTS_ROOT") or "./reports"
+    ).expanduser().resolve()
+    allow_dirs = [Path(d).expanduser().resolve() for d in (args.allow_dir or [])]
+    env_allow = os.environ.get("AR_ALLOW_DIRS") or ""
+    if env_allow:
+        for item in env_allow.split(os.pathsep):
+            if item.strip():
+                allow_dirs.append(Path(item.strip()).expanduser().resolve())
+
+    if args.daemon:
+        cmd = [
+            sys.executable,
+            "-m",
+            "agents_reports.cli",
+            "serve",
+            "--reports-dir",
+            str(reports_root),
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--idle-timeout",
+            str(args.idle_timeout),
+        ]
+        for ad in allow_dirs:
+            cmd.extend(["--allow-dir", str(ad)])
+        if args.on_submit:
+            cmd.extend(["--on-submit", args.on_submit])
+        if args.cache_dir:
+            cmd.extend(["--cache-dir", args.cache_dir])
+        if args.qlmd:
+            cmd.append("--qlmd")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "daemon": True,
+            "pid": proc.pid,
+            "url": f"http://{args.host}:{args.port}/reports/",
+        }))
+        return 0
+
+    qlmd_bin = Path(os.environ.get("AR_QLMD_BIN") or "/usr/local/bin/qlmarkdown_cli") if args.qlmd else None
+    return run_server(
+        reports_root=reports_root,
+        allowed_dirs=allow_dirs,
+        host=args.host,
+        port=args.port,
+        on_submit_cmd=args.on_submit,
+        cache_dir=Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None,
+        qlmd_bin=qlmd_bin,
+        idle_timeout_sec=args.idle_timeout,
+        open_browser=args.open,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agents-reports",
+        description="Local-first versioned review workbench and Markdown viewer for AI coding agents.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Scaffold a new versioned report bundle")
+    p_init.add_argument("project")
+    p_init.add_argument("slug")
+    p_init.add_argument("--title", default="")
+    p_init.add_argument("--date", default="")
+    p_init.add_argument("--reports-dir", default="")
+    p_init.add_argument("--force", action="store_true")
+
+    p_pub = sub.add_parser("publish", help="Compile report.md -> view.html and rebuild shelf")
+    p_pub.add_argument("md_file")
+    p_pub.add_argument("--project", default="")
+    p_pub.add_argument("--slug", default="")
+    p_pub.add_argument("--date", default="")
+    p_pub.add_argument("--delta", action="append", default=[])
+    p_pub.add_argument("--agent", default="agent")
+    p_pub.add_argument("--session-id", default="")
+    p_pub.add_argument("--session-title", default="")
+    p_pub.add_argument("--workspace", default="")
+    p_pub.add_argument("--reports-dir", default="")
+    p_pub.add_argument("--strict", action="store_true")
+    p_pub.add_argument("--no-ingest", action="store_true")
+    p_pub.add_argument("--demo", action="store_true", help="Build static demo showcase (modal preview, synthetic paths)")
+    p_pub.add_argument("--qlmd", action="store_true", help="Optional macOS qlmarkdown_cli fast-path")
+
+    p_ins = sub.add_parser("inspect", help="Ingest Downloads patches and print open review items")
+    p_ins.add_argument("bundle_id")
+    p_ins.add_argument("--ingest-downloads", action="store_true")
+    p_ins.add_argument("--reports-dir", default="")
+    p_ins.add_argument("--base-v", default="")
+    p_ins.add_argument("--open", default="")
+    p_ins.add_argument("--decisions", default="")
+    p_ins.add_argument("--att", default="")
+
+    p_seal = sub.add_parser("seal", help="Mark bundle sealed (immutable path, zero move)")
+    p_seal.add_argument("bundle_id")
+    p_seal.add_argument("--promoted-to", default="")
+    p_seal.add_argument("--force", action="store_true")
+    p_seal.add_argument("--reports-dir", default="")
+
+    p_re = sub.add_parser("reopen", help="Reopen a sealed bundle back to reviewing")
+    p_re.add_argument("bundle_id")
+    p_re.add_argument("--reports-dir", default="")
+
+    p_idx = sub.add_parser("rebuild-index", help="Rebuild catalog.js and index.html from all meta.json")
+    p_idx.add_argument("--reports-dir", default="")
+    p_idx.add_argument("--demo", action="store_true", help="Build static demo shelf with synthetic paths")
+
+    p_srv = sub.add_parser("serve", help="Run local 127.0.0.1 bridge for live persistence & /md editing")
+    p_srv.add_argument("--reports-dir", default="", help="Root directory for compiled reports (default: ./reports)")
+    p_srv.add_argument("--allow-dir", action="append", default=[], help="Additional allowlisted directory for /md viewing/editing (repeatable)")
+    p_srv.add_argument("--host", default=DEFAULT_HOST, help="Loopback bind host (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Port to bind (default: {DEFAULT_PORT})")
+    p_srv.add_argument("--on-submit", default="", help="Hook command executed on submit (shell=False, JSON on stdin)")
+    p_srv.add_argument("--daemon", action="store_true", help="Detach and run in background (foreground is default)")
+    p_srv.add_argument("--open", action="store_true", help="Open shelf URL in default browser")
+    p_srv.add_argument("--idle-timeout", type=int, default=0, help="Auto-shutdown after N idle seconds (0 = disabled)")
+    p_srv.add_argument("--cache-dir", default="", help="Override XDG cache directory")
+    p_srv.add_argument("--qlmd", action="store_true", help="Optional macOS qlmarkdown_cli fast-path")
+
+    p_mrm = sub.add_parser("fetch-mermaid", help="Download pinned Mermaid JS into XDG cache with SHA-256 verification")
+    p_mrm.add_argument("--cache-dir", default="")
+    p_mrm.add_argument("--url", default="")
+    p_mrm.add_argument("--sha256", default="")
+    p_mrm.add_argument("--force", action="store_true")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.cmd == "fetch-mermaid":
+        return _cmd_fetch_mermaid(args)
+    if args.cmd == "serve":
+        return _cmd_serve(args)
+
+    paths = get_paths(reports_dir=getattr(args, "reports_dir", "") or None)
+
+    if args.cmd == "init":
+        rc, msg = cmd_init(
+            project=args.project,
+            slug=args.slug,
+            title=args.title,
+            date_str=args.date,
+            force=args.force,
+            paths=paths,
+        )
+        if rc != 0:
+            sys.stderr.write(msg + "\n")
+        else:
+            print(msg)
+        return rc
+
+    if args.cmd == "publish":
+        if args.qlmd and paths["qlmd_bin"] is None:
+            paths["qlmd_bin"] = Path("/usr/local/bin/qlmarkdown_cli")
+        rc, res = cmd_publish(
+            md_file=args.md_file,
+            paths=paths,
+            project=args.project,
+            slug=args.slug,
+            date_str=args.date,
+            delta=args.delta,
+            agent=args.agent,
+            session_id=args.session_id,
+            session_title=args.session_title,
+            workspace=args.workspace,
+            strict=args.strict,
+            no_ingest=args.no_ingest,
+            demo_mode=args.demo,
+            use_qlmd=args.qlmd,
+        )
+        if rc != 0:
+            sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
+        else:
+            print(json.dumps(res, ensure_ascii=False))
+        return rc
+
+    if args.cmd == "inspect":
+        rc, res = cmd_inspect(
+            bundle_id=args.bundle_id,
+            paths=paths,
+            ingest_downloads=args.ingest_downloads,
+        )
+        if rc != 0:
+            sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
+        else:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return rc
+
+    if args.cmd in ("seal", "reopen"):
+        rc, res = cmd_seal_reopen(
+            bundle_id=args.bundle_id,
+            target_status="sealed" if args.cmd == "seal" else "reviewing",
+            paths=paths,
+            promoted_to=getattr(args, "promoted_to", ""),
+            force=getattr(args, "force", False),
+        )
+        if rc != 0:
+            sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
+        else:
+            print(json.dumps(res, ensure_ascii=False))
+        return rc
+
+    if args.cmd == "rebuild-index":
+        cat = rebuild_global_shelf(paths, demo_mode=args.demo)
+        print(json.dumps({
+            "ok": True,
+            "bundles": len(cat["bundles"]),
+            "index_html": str(paths["reports_root"] / "index.html"),
+        }, ensure_ascii=False))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

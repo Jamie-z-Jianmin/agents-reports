@@ -1,0 +1,80 @@
+name: Deploy GitHub Pages Demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install agents-reports with thumbnails
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -e ".[thumbnails]"
+
+      - name: Compile static --demo showcase into _site
+        run: |
+          rm -rf _site
+          cp -r examples _site
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          site = Path("_site")
+          for md in sorted(site.glob("*/*/v*/report.md")):
+              vkey = md.parent.name
+              delta = ["Added loopback hardening matrix and benchmark bars"] if vkey == "v2" else []
+              cmd = [
+                  "agents-reports",
+                  "publish",
+                  str(md),
+                  "--reports-dir",
+                  str(site),
+                  "--agent",
+                  "planner",
+                  "--session-id",
+                  f"demo-{md.parent.parent.parent.name}",
+                  "--session-title",
+                  f"{md.parent.parent.parent.name.upper()} Showcase Session",
+                  "--demo",
+                  "--no-ingest",
+              ]
+              for d in delta:
+                  cmd.extend(["--delta", d])
+              subprocess.run(cmd, check=True)
+          PY
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

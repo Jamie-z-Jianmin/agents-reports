@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+
+# Compiled static reports / local runtime artifacts
+.cache/
+*.tmp
+.DS_Store
+
+# Generated showcase bundles / attachments
+examples/**/view.html
+examples/index.html
+examples/catalog.js
+**/attachments/
