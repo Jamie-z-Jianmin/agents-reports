@@ -14,11 +14,13 @@ Security invariants enforced on every request:
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import hmac
 import html as html_lib
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -54,6 +56,7 @@ from agents_reports.compiler import (
     safe_json_for_script,
     update_catalog_entry,
     validate_bundle_id,
+    write_review_patch_md,
 )
 from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks, HookDispatcher, build_submit_event
 from agents_reports.markdown_engine import slugify
@@ -63,6 +66,8 @@ DEFAULT_PORT = int(os.environ.get("AR_BRIDGE_PORT", "19850"))
 MAX_RECENT_DOCS = 30
 MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024
 MAX_ATTACHMENTS_PER_BUNDLE = 20
+MAX_SSE_CLIENTS = 2
+MAX_APPLIED_SEND_IDS = 64
 BLOCKED_SEGMENTS = {".ssh", ".gnupg", ".aws", ".git", ".kube", ".config", ".git-credentials"}
 
 HTML_CSP = (
@@ -140,6 +145,9 @@ BRIDGE_CAPABILITIES = [
     "attachments_v1",
     "attachments_delete_v1",
     "on_submit_hooks_v1",
+    "sse_leader_v1",
+    "idempotent_submit_v1",
+    "detached_outbox_v1",
 ]
 
 
@@ -447,11 +455,65 @@ class BridgeServer(ThreadingHTTPServer):
         self.write_lock = threading.Lock()
         self.jobs_lock = threading.Lock()
         self.capture_lock = threading.Lock()
+        self.sse_lock = threading.Lock()
+        self.sse_queues: collections.deque = collections.deque()
+        self.sse_shutdown = threading.Event()
         self.report_jobs: Dict[str, Dict[str, Any]] = {}
         super().__init__(server_address, RequestHandlerClass)
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
+
+    def register_sse_client(self) -> "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]":
+        q: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]" = queue.Queue(maxsize=32)
+        with self.sse_lock:
+            while len(self.sse_queues) >= MAX_SSE_CLIENTS:
+                oldest = self.sse_queues.popleft()
+                try:
+                    oldest.put_nowait(("evicted", {"reason": "max_sse_clients"}))
+                except queue.Full:
+                    pass
+                try:
+                    oldest.put_nowait(None)
+                except queue.Full:
+                    pass
+            self.sse_queues.append(q)
+        return q
+
+    def unregister_sse_client(self, q: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]") -> None:
+        with self.sse_lock:
+            try:
+                self.sse_queues.remove(q)
+            except ValueError:
+                pass
+
+    def broadcast_sse(self, event_name: str, payload: Dict[str, Any]) -> None:
+        with self.sse_lock:
+            targets = list(self.sse_queues)
+        for q in targets:
+            try:
+                q.put_nowait((event_name, payload))
+            except queue.Full:
+                pass
+
+    def close_all_sse(self, reason: str = "idle-shutdown") -> None:
+        self.sse_shutdown.set()
+        with self.sse_lock:
+            targets = list(self.sse_queues)
+            self.sse_queues.clear()
+        for q in targets:
+            try:
+                q.put_nowait((reason, {"reason": reason}))
+            except queue.Full:
+                pass
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def active_sse_count(self) -> int:
+        with self.sse_lock:
+            return len(self.sse_queues)
 
 
 def _is_trusted_token_target(target: Path, reports_root: Path) -> bool:
@@ -633,7 +695,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Host not allowed"})
             return
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/health", "/api/report/status"):
+        if parsed.path not in ("/api/health", "/api/report/status", "/api/events"):
             self.server.touch()
 
         if parsed.path == "/api/health":
@@ -642,12 +704,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "pid": os.getpid(),
                 "port": self.server.server_port,
                 "native_capture": _screencapture_bin(self.server.hooks) is not None,
+                "active_sse_clients": self.server.active_sse_count(),
                 "capabilities": list(BRIDGE_CAPABILITIES),
             }
             extra_h = self.server.hooks.health_extra(self.server)
             if isinstance(extra_h, dict):
                 payload.update(extra_h)
             self._send_json(200, payload)
+            return
+
+        if parsed.path == "/api/events":
+            self._serve_sse_events()
             return
 
         if parsed.path in ("/", "/reports"):
@@ -769,6 +836,50 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
             return None
         return data
+
+    def _serve_sse_events(self) -> None:
+        origin = self._allowed_origin()
+        if origin == "__DENY__":
+            self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+            return
+        if self.server.sse_shutdown.is_set():
+            self._send_json(503, {"ok": False, "error": "Bridge shutting down"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+        self.close_connection = True
+
+        q = self.server.register_sse_client()
+        try:
+            self.wfile.write(b": connected\nevent: ready\ndata: {\"ok\":true}\n\n")
+            self.wfile.flush()
+            while not self.server.sse_shutdown.is_set():
+                try:
+                    item = q.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                ev_name, ev_data = item
+                frame = f"event: {ev_name}\ndata: {json.dumps(ev_data, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+                if ev_name in ("evicted", "idle-shutdown"):
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.unregister_sse_client(q)
 
     def _serve_report_static(self, raw_path: str) -> None:
         rel_raw = urllib.parse.unquote(raw_path[len("/reports") :]).lstrip("/")
@@ -974,6 +1085,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
+        self.server.broadcast_sse("md_updated", {"path": str(p), "mtime_ns": str(st_new.st_mtime_ns)})
         self._send_json(200, {
             "ok": True,
             "path": str(p),
@@ -1100,6 +1212,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if rc != 0:
                     raise RuntimeError(pub_res.get("error") or f"publish exited with {rc}")
                 bid = f"{project}/{date_str}_{slug}"
+                self.server.broadcast_sse("shelf_updated", {"bundle_id": bid})
                 self._send_json(200, {
                     "ok": True,
                     "bundle_id": bid,
@@ -1139,6 +1252,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
         dispatch = bool(body.get("dispatch", True))
+        client_send_id = str(body.get("client_send_id") or "").strip()[:128]
 
         if not isinstance(patch, dict) or patch.get("schema") not in self.server.accepted_patch_schemas:
             self._send_json(400, {"ok": False, "error": "Invalid patch schema"})
@@ -1154,16 +1268,37 @@ class BridgeHandler(BaseHTTPRequestHandler):
             cache_dir=str(self.server.cache_dir),
             qlmd_bin=str(self.server.qlmd_bin) if self.server.qlmd_bin else None,
         )
+        inspect_cmd = self.server.hooks.inspect_cmd(bid)
         try:
             with self.server.write_lock:
                 with bundle_lock(bdir):
                     base = load_comments(bdir, bid)
+                    applied_sids = list(base.get("applied_send_ids") or [])
+                    meta_p = bdir / "meta.json"
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if client_send_id and client_send_id in applied_sids:
+                        self._send_json(200, {
+                            "ok": True,
+                            "saved": True,
+                            "idempotent_replay": True,
+                            "bundle_id": bid,
+                            "added_events": 0,
+                            "latest": int(meta.get("latest") or 1),
+                            "status": str(meta.get("status") or "reviewing"),
+                            "inspect_cmd": inspect_cmd,
+                            "dispatched": False,
+                            "route": "idempotent_replay",
+                            "delivery_status": str(base.get("last_delivery_status") or "detached_pending"),
+                        })
+                        return
+
                     merged, added = merge_comments_patch(base, patch)
+                    if client_send_id:
+                        applied_sids.append(client_send_id)
+                        merged["applied_send_ids"] = applied_sids[-MAX_APPLIED_SEND_IDS:]
                     comments_path = bdir / "comments.json"
                     atomic_write_json(comments_path, merged)
 
-                    meta_p = bdir / "meta.json"
-                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
                     if patch.get("status") in ("reviewing", "sealed", "voided"):
                         changed = False
                         if meta.get("status") != patch["status"]:
@@ -1191,7 +1326,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         # Recompute event strictly server-side; client-supplied short_cmd is never executed
-        inspect_cmd = self.server.hooks.inspect_cmd(bid)
         event = build_submit_event(
             bundle_id=bid,
             version=int(meta.get("latest") or 1),
@@ -1210,6 +1344,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "inspect_cmd": event["inspect_cmd"],
             "dispatched": False,
             "route": "saved_only",
+            "delivery_status": "detached_pending",
         }
         if dispatch:
             short_cmd = str(body.get("short_cmd") or "").strip() or event["inspect_cmd"]
@@ -1232,6 +1367,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     cwd=self.server.reports_root,
                 )
                 resp_payload.update(dres)
+
+        if resp_payload.get("delivery_status") in ("delivered_live", "dispatched_async", "detached_pending"):
+            d_status = str(resp_payload["delivery_status"])
+        elif resp_payload.get("dispatched"):
+            d_status = "dispatched_async"
+        else:
+            d_status = "detached_pending"
+        resp_payload["delivery_status"] = d_status
+
+        # Persist delivery_status and write durable detached review_patch.md when agent is unreachable
+        try:
+            with bundle_lock(bdir):
+                cur_c = load_comments(bdir, bid)
+                cur_c["last_delivery_status"] = d_status
+                atomic_write_json(comments_path, cur_c)
+                if d_status == "detached_pending":
+                    rp_file = write_review_patch_md(bdir, meta, cur_c, event["inspect_cmd"])
+                    resp_payload["review_patch_path"] = str(rp_file)
+        except Exception:
+            pass
+
+        self.server.broadcast_sse(
+            "bundle_updated",
+            {"bundle_id": bid, "latest": event["version"], "status": event["status"]},
+        )
         self._send_json(200, resp_payload)
 
     def _persist_attachment(self, bdir: Path, raw: bytes) -> Dict[str, Any]:
@@ -1436,16 +1596,21 @@ def run_server(
 
     def _shutdown_handler(_signum: int, _frame: Any) -> None:
         stop_event.set()
+        server.close_all_sse("idle-shutdown")
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)
 
     if idle_timeout_sec > 0:
+        poll_step = min(30.0, max(0.5, idle_timeout_sec / 4.0))
+
         def _idle_watchdog() -> None:
-            while not stop_event.wait(30):
+            while not stop_event.wait(poll_step):
                 if (time.monotonic() - server.last_activity) >= idle_timeout_sec:
                     stop_event.set()
+                    server.close_all_sse("idle-shutdown")
+                    time.sleep(0.15)
                     server.shutdown()
                     break
 

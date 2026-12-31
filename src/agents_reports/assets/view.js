@@ -20,6 +20,9 @@
   const SCHEMA_PATCH = BAKED.patch_schema || "agents-reports/patch/v1";
   const DRAFT_KEY = "ar-draft::" + BUNDLE_ID;
   const COMPOSER_DRAFT_KEY = "ar-composer::" + BUNDLE_ID;
+  const OPENED_KEY = "ar-opened-versions";
+  const STJ_KEY = "ar-stj::" + BUNDLE_ID + "::v" + META.latest;
+  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
   const APPLIED = new Set(BAKED.applied_event_uids || []);
 
   const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -107,8 +110,42 @@
     pendingStrokes: [],
     pendingQuote: "",
     selDraft: null,
-    markBrushOn: false
+    markBrushOn: false,
+    diffFromV: null,
+    diffToV: META.latest,
+    stjApproved: {},
+    pendingClientSendId: null,
+    sseDormant: false,
+    sseActive: false,
+    orphanedMarks: []
   };
+
+  function recordOpenedVersion() {
+    try {
+      const raw = localStorage.getItem(OPENED_KEY);
+      const map = raw ? JSON.parse(raw) : {};
+      const prev = Number(map[BUNDLE_ID] || 0);
+      const cur = Number(META.latest || 1);
+      if (cur > prev) {
+        map[BUNDLE_ID] = cur;
+        localStorage.setItem(OPENED_KEY, JSON.stringify(map));
+      }
+    } catch (_) {}
+  }
+  function loadStjApproved() {
+    try {
+      const raw = localStorage.getItem(STJ_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") state.stjApproved = parsed;
+      }
+    } catch (_) {}
+  }
+  function saveStjApproved() {
+    try { localStorage.setItem(STJ_KEY, JSON.stringify(state.stjApproved)); } catch (_) {}
+  }
+  recordOpenedVersion();
+  loadStjApproved();
 
   const hashM = (location.hash || "").match(/v=v(\d+)/);
   if (hashM) {
@@ -177,6 +214,7 @@
   }
 
   function saveDraft(decisionEuids) {
+    state.pendingClientSendId = null;
     try {
       const payload = JSON.stringify({
         ts: Date.now(), owner_seq: state.owner_seq, decisions: state.decisions,
@@ -433,26 +471,37 @@
     el.btnSaveOnly.disabled = true;
     if (dispatch) el.btnSubmit.textContent = "Submitting...";
     const cmd = buildShortCmd();
+    if (!state.pendingClientSendId) state.pendingClientSendId = "send-" + mkUid(REVIEWER);
     try {
       const r = await fetch("/api/report/submit", {
         method: "POST",
         headers: { "Content-Type": "application/json", [TOKEN_HEADER]: BRIDGE_TOKEN },
-        body: JSON.stringify({ patch: buildPatchObj(), dispatch: !!dispatch, short_cmd: cmd })
+        body: JSON.stringify({
+          patch: buildPatchObj(),
+          dispatch: !!dispatch,
+          short_cmd: cmd,
+          client_send_id: state.pendingClientSendId
+        })
       });
       const data = await r.json();
       if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
       try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
       state.pendingEventUids = [];
+      state.pendingClientSendId = null;
       const dlbl = document.getElementById("draft-status-label");
       if (dlbl) dlbl.textContent = "Saved " + new Date().toTimeString().slice(0, 5);
       if (!dispatch) {
         showToast("Saved directly to comments.json");
       } else if (data.dispatched) {
         showToast(`Saved and dispatched via ${data.route || "hook"}`);
-        startVersionWatch();
+        if (!state.sseActive) startVersionWatch();
       } else {
         try { await navigator.clipboard.writeText(data.inspect_cmd || cmd); } catch (_) {}
-        showToast("Saved to comments.json; copied inspect command");
+        showToast(
+          data.delivery_status === "detached_pending"
+            ? tr("detached_pending_toast", "Saved & wrote review_patch.md; copied inspect command")
+            : "Saved to comments.json; copied inspect command"
+        );
       }
     } catch (_) {
       saveDraft(decisionEuids);
@@ -593,10 +642,193 @@
     }).join("");
   }
 
+  const normStr = (s) => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const trigramSet = (s) => {
+    const t = normStr(s);
+    const set = new Set();
+    if (!t) return set;
+    if (t.length < 3) { set.add(t); return set; }
+    for (let i = 0; i <= t.length - 3; i++) set.add(t.slice(i, i + 3));
+    return set;
+  };
+  const trigramJaccard = (a, b) => {
+    const ta = trigramSet(a), tb = trigramSet(b);
+    if (!ta.size && !tb.size) return 1.0;
+    if (!ta.size || !tb.size) return 0.0;
+    let inter = 0;
+    for (const x of ta) { if (tb.has(x)) inter++; }
+    const union = ta.size + tb.size - inter;
+    return union ? inter / union : 0.0;
+  };
+  const computeBlocksDiff = (oldBlocks, newBlocks, annIds, annQuotes) => {
+    const oldL = oldBlocks || [], newL = newBlocks || [];
+    const matchedOld = new Map();
+    const usedNew = new Set();
+    const newByDec = new Map(), newById = new Map();
+    newL.forEach((nb, ni) => {
+      if (nb.decision_id) newByDec.set(String(nb.decision_id), ni);
+      if (nb.block_id && !newById.has(String(nb.block_id))) newById.set(String(nb.block_id), ni);
+    });
+    oldL.forEach((ob, oi) => {
+      const did = String(ob.decision_id || "");
+      if (did && newByDec.has(did) && !usedNew.has(newByDec.get(did))) {
+        const ni = newByDec.get(did);
+        matchedOld.set(oi, { ni, status: ob.norm_hash === newL[ni].norm_hash ? "unchanged" : "modified", score: 1.0 });
+        usedNew.add(ni);
+        return;
+      }
+      const bid = String(ob.block_id || "");
+      if (bid && newById.has(bid) && !usedNew.has(newById.get(bid))) {
+        const ni = newById.get(bid);
+        const nb = newL[ni];
+        const sameTitle = Boolean(normStr(ob.title) && normStr(ob.title) === normStr(nb.title));
+        const sim = trigramJaccard(`${ob.title || ""}\n${ob.text || ""}`, `${nb.title || ""}\n${nb.text || ""}`);
+        if (ob.norm_hash === nb.norm_hash || bid === "blk-tldr" || bid === "blk-decisions" || sameTitle || !bid.startsWith("blk-sec-") || sim >= 0.25) {
+          const st = ob.norm_hash === nb.norm_hash ? "unchanged" : "modified";
+          matchedOld.set(oi, { ni, status: st, score: st === "unchanged" ? 1.0 : Number(sim.toFixed(3)) });
+          usedNew.add(ni);
+        }
+      }
+    });
+    oldL.forEach((ob, oi) => {
+      if (matchedOld.has(oi) || !ob.norm_hash) return;
+      const ni = newL.findIndex((nb, idx) => !usedNew.has(idx) && nb.norm_hash === ob.norm_hash);
+      if (ni >= 0) { matchedOld.set(oi, { ni, status: "unchanged", score: 1.0 }); usedNew.add(ni); }
+    });
+    const cands = [];
+    oldL.forEach((ob, oi) => {
+      if (matchedOld.has(oi)) return;
+      const oFull = `${ob.title || ""}\n${ob.text || ""}`, oBody = String(ob.text || "");
+      newL.forEach((nb, ni) => {
+        if (usedNew.has(ni)) return;
+        if (ob.kind === "decision" && nb.kind !== "decision") return;
+        const sc = Math.max(trigramJaccard(oFull, `${nb.title || ""}\n${nb.text || ""}`), trigramJaccard(oBody, String(nb.text || "")));
+        if (sc >= 0.50) cands.push({ oi, ni, sc });
+      });
+    });
+    cands.sort((a, b) => b.sc - a.sc || a.oi - b.oi);
+    const chosen = [];
+    for (const c of cands) {
+      if (matchedOld.has(c.oi) || usedNew.has(c.ni)) continue;
+      if (chosen.some((x) => (x.oi < c.oi && x.ni > c.ni) || (x.oi > c.oi && x.ni < c.ni))) continue;
+      chosen.push(c);
+      matchedOld.set(c.oi, { ni: c.ni, status: "modified", score: Number(c.sc.toFixed(3)) });
+      usedNew.add(c.ni);
+    }
+    const newFullNorm = normStr(newL.map((b) => `${b.title || ""}\n${b.text || ""}`).join("\n"));
+    const counts = { unchanged: 0, modified: 0, added: 0, removed: 0, gone: 0 };
+    const items = [];
+    const gone_blocks = [];
+    oldL.forEach((ob, oi) => {
+      if (matchedOld.has(oi)) {
+        const m = matchedOld.get(oi);
+        const nb = newL[m.ni];
+        counts[m.status]++;
+        items.push({
+          status: m.status, score: m.score, old_block_id: ob.block_id, new_block_id: nb.block_id,
+          kind: nb.kind || ob.kind, old_title: ob.title || "", new_title: nb.title || "",
+          old_text: ob.text || "", new_text: nb.text || "", gone: false
+        });
+      } else {
+        const bid = String(ob.block_id || "");
+        const isAnn = annIds.has(bid) || (ob.decision_id && annIds.has(`dec:${ob.decision_id}`));
+        const quotes = annQuotes.get(bid) || [];
+        const rescued = quotes.some((q) => { const nq = normStr(q); return nq && newFullNorm.includes(nq); });
+        const isGone = Boolean(isAnn && !rescued);
+        counts.removed++;
+        const entry = {
+          status: "removed", score: 0, old_block_id: bid, new_block_id: null, kind: ob.kind,
+          old_title: ob.title || "", new_title: "", old_text: ob.text || "", new_text: "", gone: isGone
+        };
+        items.push(entry);
+        if (isGone) { counts.gone++; gone_blocks.push(entry); }
+      }
+    });
+    newL.forEach((nb, ni) => {
+      if (!usedNew.has(ni)) {
+        counts.added++;
+        items.push({
+          status: "added", score: 0, old_block_id: null, new_block_id: nb.block_id, kind: nb.kind,
+          old_title: "", new_title: nb.title || "", old_text: "", new_text: nb.text || "", gone: false
+        });
+      }
+    });
+    return { counts, items, gone_blocks };
+  };
+
+  function collectLiveAnnotations() {
+    const annIds = new Set();
+    const annQuotes = new Map();
+    for (const c of openComments()) {
+      if (c.block_id) {
+        annIds.add(c.block_id);
+        if (c.quote) {
+          const arr = annQuotes.get(c.block_id) || [];
+          arr.push(c.quote);
+          annQuotes.set(c.block_id, arr);
+        }
+      }
+    }
+    for (const mk of state.marks || []) {
+      if (mk.block_id) {
+        annIds.add(mk.block_id);
+        const qt = mk.exact || mk.text;
+        if (qt) {
+          const arr = annQuotes.get(mk.block_id) || [];
+          arr.push(qt);
+          annQuotes.set(mk.block_id, arr);
+        }
+      }
+    }
+    return { annIds, annQuotes };
+  }
+
+  function buildStillToJudge(vNum) {
+    if (vNum < 2 || vNum !== META.latest || !BAKED.latest_diff) return [];
+    const diff = BAKED.latest_diff;
+    const byOldId = new Map();
+    for (const it of diff.items || []) {
+      if (it.old_block_id) byOldId.set(it.old_block_id, it);
+    }
+    const items = [];
+    const seenBlocks = new Set();
+    for (const c of openComments()) {
+      if (Number(c.version || 0) >= vNum) continue;
+      const d = byOldId.get(c.block_id);
+      const firstNote = (c.events && c.events[0] && c.events[0].note) || "";
+      let tag = "unchanged";
+      let jumpBlock = c.block_id;
+      if (d) {
+        if (d.gone || d.status === "removed") { tag = "gone"; jumpBlock = ""; }
+        else if (d.status === "modified") { tag = "changed"; jumpBlock = d.new_block_id || c.block_id; }
+        else { tag = "unchanged"; jumpBlock = d.new_block_id || c.block_id; }
+      }
+      seenBlocks.add(c.block_id);
+      items.push({
+        id: `comment:${c.uid}`,
+        tag,
+        label: `${c.short_id} · ${(d && (d.new_title || d.old_title)) || c.block_id}: ${firstNote.slice(0, 72)}`,
+        jumpBlock
+      });
+    }
+    for (const gb of diff.gone_blocks || []) {
+      if (seenBlocks.has(gb.old_block_id)) continue;
+      items.push({
+        id: `gone:${gb.old_block_id}`,
+        tag: "gone",
+        label: `${gb.old_title || gb.old_block_id}`,
+        jumpBlock: ""
+      });
+    }
+    return items;
+  }
+
   function renderSurface() {
     const vKeys = Object.keys(BAKED.versions).map((k) => parseInt(k.slice(1), 10)).sort((a, b) => a - b);
     const hasPrev = vKeys.length > 1;
     const prevNum = hasPrev ? vKeys[vKeys.length - 2] : vKeys[0];
+    if (state.diffFromV == null || !BAKED.versions["v" + state.diffFromV]) state.diffFromV = prevNum;
+    if (!BAKED.versions["v" + state.diffToV]) state.diffToV = META.latest;
     const vmCtrl = document.getElementById("view-mode-control");
     if (vmCtrl) vmCtrl.style.display = hasPrev ? "" : "none";
     document.getElementById("vm-prev").disabled = !hasPrev;
@@ -637,15 +869,74 @@
     `;
 
     if (state.viewMode === "diff" && hasPrev) {
-      const oldV = BAKED.versions["v" + prevNum];
-      const newV = BAKED.versions["v" + META.latest];
+      const fV = state.diffFromV;
+      const tV = state.diffToV;
+      const oldV = BAKED.versions["v" + fV] || BAKED.versions["v" + prevNum];
+      const newV = BAKED.versions["v" + tV] || BAKED.versions["v" + META.latest];
+      const { annIds, annQuotes } = collectLiveAnnotations();
+      const diffData = (BAKED.latest_diff && BAKED.latest_diff.from_v === fV && BAKED.latest_diff.to_v === tV && !state.pendingEventUids.length)
+        ? BAKED.latest_diff
+        : computeBlocksDiff(oldV.blocks_ir || [], newV.blocks_ir || [], annIds, annQuotes);
+      const cnt = diffData.counts || { added: 0, modified: 0, unchanged: 0, removed: 0, gone: 0 };
+      const vOpts = (selV) => vKeys.map((vk) => `<option value="${vk}" ${vk === selV ? "selected" : ""}>v${vk}</option>`).join("");
+      const changedItems = (diffData.items || []).filter((it) => it.status !== "unchanged");
+      const diffCardsHtml = changedItems.length
+        ? changedItems.map((it) => {
+            const badgeCls = it.gone ? "is-gone" : (it.status === "modified" ? "is-changed" : "is-unchanged");
+            const badgeTxt = it.gone ? tr("diff_gone", "Gone") : (it.status === "added" ? tr("diff_added", "Added") : (it.status === "removed" ? tr("diff_removed", "Removed") : `${tr("diff_modified", "Modified")} (${Math.round((it.score || 0) * 100)}%)`));
+            const title = it.new_title || it.old_title || it.new_block_id || it.old_block_id || "Section";
+            const body = it.status === "modified"
+              ? `<div class="diff-row"><div class="diff-col old"><strong>v${fV} · ${esc(it.old_title || "")}</strong><pre class="diff-excerpt">${esc((it.old_text || "").slice(0, 600))}</pre></div><div class="diff-col new"><strong>v${tV} · ${esc(it.new_title || "")}</strong><pre class="diff-excerpt">${esc((it.new_text || "").slice(0, 600))}</pre></div></div>`
+              : `<pre class="diff-excerpt">${esc((it.new_text || it.old_text || "").slice(0, 600))}</pre>`;
+            return `<article class="diff-block-card ${it.gone ? "is-gone" : ""}">
+              <div class="diff-block-head"><span class="diff-block-title">${esc(title)}</span><span class="stj-tag ${badgeCls}">${esc(badgeTxt)}</span></div>
+              ${body}
+            </article>`;
+          }).join("")
+        : `<p class="comment-meta">No structural changes between v${fV} and v${tV}.</p>`;
+
       html += `<section class="a2ui-block" data-block-id="blk-diff">
-        <div class="block-head"><h2>Version Diff (v${prevNum} -> v${META.latest})</h2>${anchorBtn("blk-tldr")}</div>
-        <div class="diff-row">
-          <div class="diff-col old"><strong>v${prevNum} · ${esc(fmtDateTime(oldV.created_at))}</strong><ul class="prose-list">${(oldV.frontmatter.tldr || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
-          <div class="diff-col new"><strong>v${META.latest} · ${esc(fmtDateTime(newV.created_at))}</strong><ul class="prose-list">${(newV.frontmatter.tldr || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
-        </div></section>`;
+        <div class="block-head"><h2>Version Diff (v${fV} -> v${tV})</h2>${anchorBtn("blk-tldr")}</div>
+        <div class="diff-picker-bar">
+          <div class="diff-picker-controls">
+            <span>${esc(tr("diff_compare_lbl", "Compare"))}</span>
+            <select id="diff-from-sel" aria-label="From version">${vOpts(fV)}</select>
+            <span aria-hidden="true">-></span>
+            <select id="diff-to-sel" aria-label="To version">${vOpts(tV)}</select>
+          </div>
+          <div class="diff-summary-pills">
+            <span class="meta-chip">+${cnt.added} ${esc(tr("diff_added", "Added"))}</span>
+            <span class="meta-chip">~${cnt.modified} ${esc(tr("diff_modified", "Modified"))}</span>
+            <span class="meta-chip">=${cnt.unchanged} ${esc(tr("diff_unchanged", "Unchanged"))}</span>
+            <span class="meta-chip">-${cnt.removed} ${esc(tr("diff_removed", "Removed"))}</span>
+            ${cnt.gone ? `<span class="gone-badge">${cnt.gone} ${esc(tr("diff_gone", "Gone"))}</span>` : ""}
+          </div>
+        </div>
+        ${diffCardsHtml}
+      </section>`;
     } else {
+      const stjItems = buildStillToJudge(vNum);
+      if (stjItems.length) {
+        const remaining = stjItems.filter((x) => !state.stjApproved[x.id]).length;
+        const hasGone = stjItems.some((x) => x.tag === "gone");
+        const tagLabel = (t) => t === "gone" ? tr("stj_gone", "Block deleted (gone)") : (t === "changed" ? tr("stj_changed", "Changed: verify") : tr("stj_unchanged", "Unchanged: check if missed"));
+        html += `<section class="still-to-judge ${hasGone ? "has-gone" : ""}" id="still-to-judge-bar" aria-label="Still to judge checklist">
+          <div class="stj-head">
+            <span class="stj-title">${esc(tr("still_to_judge_title", "Still to Judge"))} <span class="meta-chip">${remaining}/${stjItems.length}</span></span>
+            <button type="button" class="btn-quiet" id="btn-stj-approve-all">${esc(tr("approve_all", "Approve All"))}</button>
+          </div>
+          <div class="stj-list">${stjItems.map((it) => {
+            const done = !!state.stjApproved[it.id];
+            return `<div class="stj-item ${done ? "is-done" : ""}">
+              <div class="stj-item-left">
+                <label><input type="checkbox" data-stj-id="${esc(it.id)}" ${done ? "checked" : ""}><span class="stj-tag is-${esc(it.tag)}">${esc(tagLabel(it.tag))}</span><span class="stj-item-text" title="${esc(it.label)}">${esc(it.label)}</span></label>
+              </div>
+              ${it.jumpBlock ? `<button type="button" class="btn-link" data-jump-block="${esc(it.jumpBlock)}">Jump</button>` : ""}
+            </div>`;
+          }).join("")}</div>
+        </section>`;
+      }
+      html += `<div id="orphan-marks-slot"></div>`;
       if (fm.metrics && fm.metrics.length) {
         html += `<div class="metric-strip">${fm.metrics.map((m) => `<div class="metric-cell"><span class="metric-label">${esc(m.label || "")}</span><span class="metric-value ${esc(m.tone || "")}">${esc(m.value || "")}</span><span class="metric-sub">${esc(m.sub || "")}</span></div>`).join("")}</div>`;
       }
@@ -786,7 +1077,7 @@
     });
   }
 
-  function highlightInContainer(container, targetText, markId) {
+  function highlightInContainer(container, targetText, markId, prefix, suffix, requireUnique) {
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     const segments = [];
     let full = "";
@@ -799,9 +1090,35 @@
       segments.push({ node: n, start: full.length, end: full.length + val.length });
       full += val;
     }
-    if (!full) return false;
-    const idx = full.indexOf(targetText);
-    if (idx < 0) return false;
+    if (!full || !targetText) return false;
+    const positions = [];
+    let pos = full.indexOf(targetText);
+    while (pos >= 0) {
+      positions.push(pos);
+      pos = full.indexOf(targetText, pos + 1);
+    }
+    if (!positions.length) return false;
+    let idx = positions[0];
+    if (prefix || suffix) {
+      let bestScore = -1;
+      for (const p of positions) {
+        let sc = 0;
+        if (prefix) {
+          const before = full.slice(Math.max(0, p - prefix.length), p);
+          if (before === prefix) sc += prefix.length * 2;
+          else if (before.endsWith(prefix.slice(-Math.min(12, prefix.length)))) sc += 10;
+        }
+        if (suffix) {
+          const after = full.slice(p + targetText.length, p + targetText.length + suffix.length);
+          if (after === suffix) sc += suffix.length * 2;
+          else if (after.startsWith(suffix.slice(0, Math.min(12, suffix.length)))) sc += 10;
+        }
+        if (sc > bestScore) { bestScore = sc; idx = p; }
+      }
+      if (requireUnique && positions.length > 1 && bestScore <= 0) return false;
+    } else if (requireUnique && positions.length > 1) {
+      return false;
+    }
     const endIdx = idx + targetText.length;
     const hits = segments.filter((s) => s.end > idx && s.start < endIdx);
     for (let i = hits.length - 1; i >= 0; i--) {
@@ -821,16 +1138,66 @@
     return hits.length > 0;
   }
 
-  function applyUserMarks() {
-    if (!state.marks || !state.marks.length) return;
-    const containers = Array.from(el.surface.querySelectorAll("p, li, td, th, blockquote, .decision-note, .viz-ab-p, .viz-ab-li, h2, h3"));
-    for (const mk of state.marks) {
-      if (!mk.text || mk.text.length < 2) continue;
-      let placed = false;
-      for (const c of containers) {
-        if (highlightInContainer(c, mk.text, mk.id)) { placed = true; break; }
+  function findBlockContainers(blockId) {
+    if (!blockId) return [];
+    const exact = el.surface.querySelector(`#${CSS.escape(blockId)}`) || el.surface.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`);
+    if (!exact) return [];
+    if (exact.classList.contains("spec-section-head")) {
+      const nodes = [exact];
+      let cur = exact.nextElementSibling;
+      while (cur && !cur.classList.contains("spec-section-head")) {
+        nodes.push(cur);
+        cur = cur.nextElementSibling;
       }
-      if (!placed) highlightInContainer(el.surface, mk.text, mk.id);
+      return nodes;
+    }
+    return [exact];
+  }
+
+  function applyUserMarks() {
+    state.orphanedMarks = [];
+    const slot = document.getElementById("orphan-marks-slot");
+    if (!state.marks || !state.marks.length) {
+      if (slot) slot.innerHTML = "";
+      return;
+    }
+    for (const mk of state.marks) {
+      const exact = mk.exact || mk.text || "";
+      if (exact.length < 2) continue;
+      const pfx = mk.prefix || "";
+      const sfx = mk.suffix || "";
+      let placed = false;
+      const blkNodes = findBlockContainers(mk.block_id);
+      // Tier 1: block container + prefix/suffix
+      if (blkNodes.length && (pfx || sfx)) {
+        for (const c of blkNodes) {
+          if (highlightInContainer(c, exact, mk.id, pfx, sfx, false)) { placed = true; break; }
+        }
+      }
+      // Tier 2: block container exact
+      if (!placed && blkNodes.length) {
+        for (const c of blkNodes) {
+          if (highlightInContainer(c, exact, mk.id, "", "", false)) { placed = true; break; }
+        }
+      }
+      // Tier 3: document-wide unique exact (or prefix/suffix disambiguated)
+      if (!placed) {
+        placed = highlightInContainer(el.surface, exact, mk.id, pfx, sfx, true);
+      }
+      if (!placed) state.orphanedMarks.push(mk);
+    }
+    if (slot) {
+      if (!state.orphanedMarks.length) {
+        slot.innerHTML = "";
+      } else {
+        slot.innerHTML = `<section class="orphan-marks-strip" aria-label="Detached highlights">
+          <div class="stj-head"><span class="stj-title">${esc(tr("orphan_marks_title", "Detached Highlights"))} <span class="meta-chip">${state.orphanedMarks.length}</span></span></div>
+          ${state.orphanedMarks.map((mk) => `<div class="orphan-mark-row">
+            <span class="orphan-mark-quote">"${esc(mk.exact || mk.text || "")}"</span>
+            <button type="button" class="btn-link is-danger" data-rm-orphan-mark="${esc(mk.id)}">Remove</button>
+          </div>`).join("")}
+        </section>`;
+      }
     }
   }
 
@@ -844,9 +1211,18 @@
   }
 
   function addMarkFromDraft(draft) {
-    if (!draft || !draft.text) return null;
+    if (!draft || !(draft.exact || draft.text)) return null;
     const id = mkUid("mark");
-    const mk = { id, block_id: draft.block_id || "blk-tldr", text: draft.text, ts: nowIso() };
+    const exact = draft.exact || draft.text;
+    const mk = {
+      id,
+      block_id: draft.block_id || "blk-tldr",
+      exact,
+      text: exact,
+      prefix: draft.prefix || "",
+      suffix: draft.suffix || "",
+      ts: nowIso()
+    };
     state.marks.push(mk);
     saveDraft(decisionEuids);
     renderSurface();
@@ -1019,11 +1395,37 @@
   });
   document.querySelectorAll('input[name="commentFilter"]').forEach((r) => r.addEventListener("change", (e) => { state.commentFilter = e.target.value; renderComments(); }));
   el.surface.addEventListener("change", (e) => {
+    if (e.target.id === "diff-from-sel") { state.diffFromV = parseInt(e.target.value, 10); renderSurface(); return; }
+    if (e.target.id === "diff-to-sel") { state.diffToV = parseInt(e.target.value, 10); renderSurface(); return; }
+    const stjId = e.target.getAttribute("data-stj-id");
+    if (stjId) {
+      if (e.target.checked) state.stjApproved[stjId] = true;
+      else delete state.stjApproved[stjId];
+      saveStjApproved();
+      renderSurface();
+      return;
+    }
     const did = e.target.getAttribute("data-dec-id");
     if (did) setDecision(did, e.target.value);
   });
 
   el.surface.addEventListener("click", (e) => {
+    if (e.target.closest("#btn-stj-approve-all")) {
+      for (const it of buildStillToJudge(META.latest)) state.stjApproved[it.id] = true;
+      saveStjApproved();
+      renderSurface();
+      showToast("All items verified");
+      return;
+    }
+    const rmOrph = e.target.closest("[data-rm-orphan-mark]");
+    if (rmOrph) {
+      const mid = rmOrph.getAttribute("data-rm-orphan-mark");
+      state.marks = state.marks.filter((m) => m.id !== mid);
+      saveDraft(decisionEuids);
+      renderSurface();
+      showToast("Removed detached highlight");
+      return;
+    }
     const abTab = e.target.closest(".viz-ab-tab[data-ab-group]");
     if (abTab) {
       const grp = abTab.getAttribute("data-ab-group");
@@ -1082,7 +1484,18 @@
       const heads = Array.from(el.surface.querySelectorAll(".spec-section-head[data-block-id]"));
       for (const h of heads) { if (h.getBoundingClientRect().top <= r.top + 20) blkId = h.getAttribute("data-block-id"); }
     }
-    const draft = { text: txt.slice(0, 180), block_id: blkId };
+    const exact = txt.slice(0, 180);
+    let prefix = "", suffix = "";
+    try {
+      const blockRoot = anc.closest("p, li, td, th, blockquote, .decision-note, section") || el.surface;
+      const fullTxt = blockRoot.textContent || "";
+      const hitPos = fullTxt.indexOf(exact);
+      if (hitPos >= 0) {
+        prefix = fullTxt.slice(Math.max(0, hitPos - 32), hitPos);
+        suffix = fullTxt.slice(hitPos + exact.length, hitPos + exact.length + 32);
+      }
+    } catch (_) {}
+    const draft = { text: exact, exact, prefix, suffix, block_id: blkId };
     if (state.markBrushOn) {
       sel.removeAllRanges();
       const mk = addMarkFromDraft(draft);
@@ -1453,10 +1866,11 @@
   if (rsCtrl) rsCtrl.addEventListener("change", (e) => {
     if (e.target.name !== "reportStatus") return;
     const next = e.target.value === "sealed" ? "sealed" : (e.target.value === "voided" ? "voided" : "reviewing");
-    if (next === "sealed" && openComments().length > 0) {
+    const uncheckedStj = buildStillToJudge(META.latest).filter((x) => !state.stjApproved[x.id]);
+    if (next === "sealed" && (openComments().length > 0 || uncheckedStj.length > 0)) {
       if (el.rsReviewing) el.rsReviewing.checked = state.status !== "voided";
       if (el.rsVoided) el.rsVoided.checked = state.status === "voided";
-      showToast(`${openComments().length} open comments remain before sealing`);
+      showToast(openComments().length > 0 ? `${openComments().length} open comments remain before sealing` : `${uncheckedStj.length} still-to-judge items remain unchecked`);
       return;
     }
     state.status = next;
@@ -1629,8 +2043,78 @@
     }
   });
 
+  function isSseDormantForToken() {
+    if (state.sseDormant) return true;
+    try {
+      const raw = localStorage.getItem(SSE_DORMANT_KEY);
+      if (!raw) return false;
+      const obj = JSON.parse(raw);
+      return obj && obj.origin === location.origin && obj.token === BRIDGE_TOKEN;
+    } catch (_) { return false; }
+  }
+  function markSseDormantForToken() {
+    state.sseDormant = true;
+    state.sseActive = false;
+    try {
+      localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: BRIDGE_TOKEN, ts: Date.now() }));
+    } catch (_) {}
+    const dlbl = document.getElementById("draft-status-label");
+    if (dlbl) dlbl.textContent = tr("bridge_dormant", "Bridge dormant");
+  }
+  function initLiveSseBus() {
+    if (!IS_BRIDGE || typeof EventSource === "undefined" || isSseDormantForToken()) return;
+    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
+    const handleEvent = (type, payload) => {
+      if (type === "idle-shutdown" || type === "evicted") {
+        if (!payload || !payload.token || payload.token === BRIDGE_TOKEN) markSseDormantForToken();
+        return;
+      }
+      if (type === "ready") { state.sseActive = true; return; }
+      if (type === "bundle_updated" && payload && payload.bundle_id === BUNDLE_ID && Number(payload.latest || 0) > Number(META.latest)) {
+        const hasTyped = (el.composerText && el.composerText.value.trim().length > 0) || state.pendingEventUids.length > 0;
+        if (!hasTyped) { showToast(`v${payload.latest} is ready, refreshing...`); setTimeout(() => location.reload(), 650); }
+        else { el.btnReload.textContent = `Load v${payload.latest}`; el.btnReload.style.display = ""; showToast(`v${payload.latest} is ready`); }
+      }
+    };
+    if (bc) bc.onmessage = (ev) => { if (ev.data) handleEvent(ev.data.type, ev.data.payload); };
+    const runLeader = () => new Promise((resolve) => {
+      if (isSseDormantForToken()) { resolve(); return; }
+      const es = new EventSource("/api/events");
+      let closed = false;
+      const closeAndRelease = (dormant, reason) => {
+        if (closed) return;
+        closed = true;
+        try { es.close(); } catch (_) {}
+        if (dormant) {
+          markSseDormantForToken();
+          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: BRIDGE_TOKEN } });
+        }
+        resolve();
+      };
+      const emit = (type, raw) => {
+        let data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+        handleEvent(type, data);
+        if (bc) bc.postMessage({ type, payload: data });
+      };
+      es.addEventListener("ready", (e) => emit("ready", e.data));
+      es.addEventListener("bundle_updated", (e) => emit("bundle_updated", e.data));
+      es.addEventListener("shelf_updated", (e) => emit("shelf_updated", e.data));
+      es.addEventListener("idle-shutdown", () => closeAndRelease(true, "idle-shutdown"));
+      es.addEventListener("evicted", () => closeAndRelease(true, "evicted"));
+      es.onerror = () => closeAndRelease(true, "idle-shutdown");
+      window.addEventListener("pagehide", () => closeAndRelease(false), { once: true });
+    });
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
+    } else {
+      runLeader();
+    }
+  }
+
   _renderAllWithMermaid();
   initMultiSessionSidebar();
+  initLiveSseBus();
   const hadDraft = restoreComposerDraft();
   if (!hadDraft && window.matchMedia("(min-width: 1280px)").matches && isRailPinned()) {
     setRailOpen(true, false);

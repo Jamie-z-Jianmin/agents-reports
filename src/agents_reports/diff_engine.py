@@ -1,0 +1,373 @@
+"""Two-Pass Block IR extractor & diff engine (Pass 1 exact anchor/hash + Pass 2 3-gram Jaccard LCS).
+
+Zero external dependencies. Mirrors the client-side diff algorithm used in view.js so
+compile-time `stillToJudge` / `gone` alerts and interactive `vA vs vB` diffs stay 100% consistent.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+_WS_RE = re.compile(r"\s+")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})([A-Za-z0-9_-]*)(.*)$")
+_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*$")
+_EXPLICIT_ID_RE = re.compile(r"\s*\{#([a-zA-Z0-9_-]+)\}\s*$")
+
+
+def _norm_text(raw: str) -> str:
+    return _WS_RE.sub(" ", (raw or "").strip()).lower()
+
+
+def _norm_hash(raw: str) -> str:
+    return hashlib.sha256(_norm_text(raw).encode("utf-8")).hexdigest()[:16]
+
+
+def _trigrams(raw: str) -> Set[str]:
+    s = _norm_text(raw)
+    if not s:
+        return set()
+    if len(s) < 3:
+        return {s}
+    return {s[i : i + 3] for i in range(len(s) - 2)}
+
+
+def trigram_jaccard(a: str, b: str) -> float:
+    ta, tb = _trigrams(a), _trigrams(b)
+    if not ta and not tb:
+        return 1.0
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    return inter / union if union else 0.0
+
+
+def extract_blocks_ir(
+    raw_md: str,
+    *,
+    frontmatter: Dict[str, Any],
+    decisions: List[Dict[str, Any]],
+    headings: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Extract deterministic structural blocks_ir from a report version's Markdown + frontmatter."""
+    blocks: List[Dict[str, Any]] = []
+
+    # 1. TL;DR block
+    tldr_lines = [str(x).strip() for x in (frontmatter.get("tldr") or []) if str(x).strip()]
+    tldr_text = "\n".join(tldr_lines)
+    blocks.append({
+        "block_id": "blk-tldr",
+        "kind": "tldr",
+        "heading_path": "Summary",
+        "title": str(frontmatter.get("title") or "Summary"),
+        "text": tldr_text,
+        "norm_hash": _norm_hash(tldr_text),
+    })
+
+    # 2. Decision cards (stable decision_id anchor)
+    for d in decisions or []:
+        did = str(d.get("id") or "")
+        opts_txt = " | ".join(f"{o.get('value')}:{o.get('label')}" for o in (d.get("options") or []))
+        d_text = f"{d.get('title') or ''}\n{opts_txt}\n{d.get('note') or ''}".strip()
+        blocks.append({
+            "block_id": f"dec:{did}",
+            "decision_id": did,
+            "kind": "decision",
+            "heading_path": "Decisions",
+            "title": str(d.get("title") or did),
+            "text": d_text,
+            "norm_hash": _norm_hash(d_text),
+        })
+
+    # Strip frontmatter before scanning body sections
+    body = raw_md or ""
+    if body.startswith("---\n") or body.startswith("---\r\n"):
+        end_m = re.search(r"\r?\n---\r?\n", body[4:])
+        if end_m:
+            body = body[4 + end_m.end() :]
+
+    heading_id_by_title: Dict[str, str] = {}
+    heading_order: List[Tuple[str, str]] = []
+    for h in headings or []:
+        hid = str(h.get("id") or "")
+        htxt = str(h.get("text") or "").strip()
+        if hid:
+            heading_order.append((hid, htxt))
+            heading_id_by_title[_norm_text(htxt)] = hid
+
+    cur_id = "blk-intro"
+    cur_title = "Intro"
+    cur_lines: List[str] = []
+    h_idx = 0
+
+    def _flush_section() -> None:
+        nonlocal cur_lines
+        txt = "\n".join(cur_lines).strip()
+        if not txt and cur_id == "blk-intro":
+            cur_lines = []
+            return
+        kind = "prose"
+        if "```mermaid" in txt.lower():
+            kind = "mermaid"
+        elif "```viz-ab" in txt.lower():
+            kind = "viz-ab"
+        elif "\n| " in txt or txt.startswith("| "):
+            kind = "table"
+        combined = f"{cur_title}\n{txt}".strip()
+        blocks.append({
+            "block_id": cur_id,
+            "kind": kind,
+            "heading_path": cur_title,
+            "title": cur_title,
+            "text": txt,
+            "norm_hash": _norm_hash(combined),
+        })
+        cur_lines = []
+
+    lines = body.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        fm = _FENCE_OPEN_RE.match(line)
+        if fm:
+            fchar, flen = fm.group(1)[0], len(fm.group(1))
+            cur_lines.append(line)
+            i += 1
+            while i < n:
+                cur_lines.append(lines[i])
+                if re.match(rf"^\s*{re.escape(fchar)}{{{flen},}}\s*$", lines[i]):
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        # Skip :::decision blocks (already captured with stable decision_id)
+        if line.startswith(":::decision{"):
+            i += 1
+            while i < n and lines[i].strip() != ":::":
+                i += 1
+            i += 1
+            continue
+
+        hm = _HEADING_RE.match(line)
+        if hm:
+            _flush_section()
+            raw_t = hm.group(2).strip()
+            exp_m = _EXPLICIT_ID_RE.search(raw_t)
+            clean_t = _EXPLICIT_ID_RE.sub("", raw_t).strip()
+            if exp_m:
+                cur_id = exp_m.group(1)
+            elif _norm_text(clean_t) in heading_id_by_title:
+                cur_id = heading_id_by_title[_norm_text(clean_t)]
+            elif h_idx < len(heading_order):
+                cur_id = heading_order[h_idx][0]
+            else:
+                cur_id = f"blk-sec-{len(blocks) + 1}"
+            h_idx += 1
+            cur_title = clean_t
+            i += 1
+            continue
+
+        cur_lines.append(line)
+        i += 1
+
+    _flush_section()
+    return blocks
+
+
+def _lcs_pairs(pairs: List[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
+    """Order-preserving max-weight matching between old indices and new indices (small N DP)."""
+    if not pairs:
+        return []
+    # Deduplicate by sorting old_idx asc, new_idx asc
+    by_old: Dict[int, List[Tuple[int, float]]] = {}
+    for oi, ni, score in pairs:
+        by_old.setdefault(oi, []).append((ni, score))
+    olds = sorted(by_old.keys())
+    # Dynamic programming over (oi_pos, last_ni) keeping monotonic increasing new indices
+    dp: Dict[int, Tuple[float, List[Tuple[int, int, float]]]] = {-1: (0.0, [])}
+    for oi in olds:
+        nxt = dict(dp)
+        for ni, sc in by_old[oi]:
+            best_prev_score = -1.0
+            best_prev_list: List[Tuple[int, int, float]] = []
+            for prev_ni, (pscore, plist) in dp.items():
+                if prev_ni < ni and pscore > best_prev_score:
+                    best_prev_score = pscore
+                    best_prev_list = plist
+            if best_prev_score >= 0.0:
+                cand_score = best_prev_score + sc
+                cur_at_ni = nxt.get(ni)
+                if cur_at_ni is None or cand_score > cur_at_ni[0]:
+                    nxt[ni] = (cand_score, best_prev_list + [(oi, ni, sc)])
+        dp = nxt
+    best = max(dp.values(), key=lambda x: x[0])
+    return best[1]
+
+
+def diff_blocks_ir(
+    old_blocks: Sequence[Dict[str, Any]],
+    new_blocks: Sequence[Dict[str, Any]],
+    *,
+    annotated_block_ids: Optional[Set[str]] = None,
+    annotated_quotes: Optional[Dict[str, List[str]]] = None,
+    jaccard_threshold: float = 0.50,
+) -> Dict[str, Any]:
+    """Two-Pass Block IR diff.
+
+    Pass 1: Exact `decision_id`, exact `block_id` (when same kind), or exact `norm_hash`.
+    Pass 2: Character 3-gram Jaccard >= 0.50 with order-preserving LCS pairing.
+    `gone` is flagged ONLY when an old block was annotated/marked/unresolved AND has no match in Pass 1/2
+    and none of its annotated quotes appear in the new version's full text.
+    """
+    ann_ids = set(annotated_block_ids or set())
+    ann_quotes = annotated_quotes or {}
+    old_list = list(old_blocks or [])
+    new_list = list(new_blocks or [])
+
+    matched_old: Dict[int, Tuple[int, str, float]] = {}  # oi -> (ni, status, score)
+    used_new: Set[int] = set()
+
+    # Pass 1a: exact decision_id or exact block_id
+    new_by_dec: Dict[str, int] = {}
+    new_by_id: Dict[str, int] = {}
+    for ni, nb in enumerate(new_list):
+        if nb.get("decision_id"):
+            new_by_dec[str(nb["decision_id"])] = ni
+        bid = str(nb.get("block_id") or "")
+        if bid and bid not in new_by_id:
+            new_by_id[bid] = ni
+
+    for oi, ob in enumerate(old_list):
+        did = str(ob.get("decision_id") or "")
+        if did and did in new_by_dec and new_by_dec[did] not in used_new:
+            ni = new_by_dec[did]
+            st = "unchanged" if ob.get("norm_hash") == new_list[ni].get("norm_hash") else "modified"
+            matched_old[oi] = (ni, st, 1.0)
+            used_new.add(ni)
+            continue
+        bid = str(ob.get("block_id") or "")
+        if bid and bid in new_by_id and new_by_id[bid] not in used_new:
+            ni = new_by_id[bid]
+            nb = new_list[ni]
+            same_title = bool(_norm_text(str(ob.get("title") or "")) and _norm_text(str(ob.get("title") or "")) == _norm_text(str(nb.get("title") or "")))
+            sim = trigram_jaccard(
+                f"{ob.get('title', '')}\n{ob.get('text', '')}",
+                f"{nb.get('title', '')}\n{nb.get('text', '')}",
+            )
+            is_positional = bid.startswith("blk-sec-")
+            if ob.get("norm_hash") == nb.get("norm_hash") or bid in ("blk-tldr", "blk-decisions") or same_title or not is_positional or sim >= 0.25:
+                st = "unchanged" if ob.get("norm_hash") == nb.get("norm_hash") else "modified"
+                matched_old[oi] = (ni, st, 1.0 if st == "unchanged" else round(sim, 3))
+                used_new.add(ni)
+
+    # Pass 1b: exact norm_hash (handles renamed/moved headings with identical body)
+    new_by_hash: Dict[str, List[int]] = {}
+    for ni, nb in enumerate(new_list):
+        if ni not in used_new and nb.get("norm_hash"):
+            new_by_hash.setdefault(str(nb["norm_hash"]), []).append(ni)
+
+    for oi, ob in enumerate(old_list):
+        if oi in matched_old:
+            continue
+        nh = str(ob.get("norm_hash") or "")
+        cands = [ni for ni in new_by_hash.get(nh, []) if ni not in used_new]
+        if cands:
+            ni = cands[0]
+            matched_old[oi] = (ni, "unchanged", 1.0)
+            used_new.add(ni)
+
+    # Pass 2: fuzzy 3-gram Jaccard >= threshold + order-preserving LCS
+    fuzzy_cands: List[Tuple[int, int, float]] = []
+    for oi, ob in enumerate(old_list):
+        if oi in matched_old:
+            continue
+        o_full = f"{ob.get('title', '')}\n{ob.get('text', '')}"
+        o_body = str(ob.get("text") or "")
+        for ni, nb in enumerate(new_list):
+            if ni in used_new:
+                continue
+            if ob.get("kind") == "decision" and nb.get("kind") != "decision":
+                continue
+            n_full = f"{nb.get('title', '')}\n{nb.get('text', '')}"
+            n_body = str(nb.get("text") or "")
+            sc = max(trigram_jaccard(o_full, n_full), trigram_jaccard(o_body, n_body))
+            if sc >= jaccard_threshold:
+                fuzzy_cands.append((oi, ni, sc))
+
+    for oi, ni, sc in _lcs_pairs(fuzzy_cands):
+        if oi not in matched_old and ni not in used_new:
+            matched_old[oi] = (ni, "modified", round(sc, 3))
+            used_new.add(ni)
+
+    # Full normalized new text for TextQuote rescue before raising `gone`
+    new_full_norm = _norm_text("\n".join(f"{b.get('title', '')}\n{b.get('text', '')}" for b in new_list))
+
+    items: List[Dict[str, Any]] = []
+    gone_blocks: List[Dict[str, Any]] = []
+    counts = {"unchanged": 0, "modified": 0, "added": 0, "removed": 0, "gone": 0}
+
+    for oi, ob in enumerate(old_list):
+        if oi in matched_old:
+            ni, st, sc = matched_old[oi]
+            nb = new_list[ni]
+            counts[st] += 1
+            items.append({
+                "status": st,
+                "score": sc,
+                "old_block_id": ob.get("block_id"),
+                "new_block_id": nb.get("block_id"),
+                "kind": nb.get("kind") or ob.get("kind"),
+                "old_title": ob.get("title") or "",
+                "new_title": nb.get("title") or "",
+                "old_text": ob.get("text") or "",
+                "new_text": nb.get("text") or "",
+                "gone": False,
+            })
+        else:
+            bid = str(ob.get("block_id") or "")
+            is_annotated = bid in ann_ids or (ob.get("decision_id") and f"dec:{ob['decision_id']}" in ann_ids)
+            quotes = ann_quotes.get(bid) or []
+            rescued_by_quote = bool(quotes and any(_norm_text(q) and _norm_text(q) in new_full_norm for q in quotes))
+            is_gone = bool(is_annotated and not rescued_by_quote)
+            counts["removed"] += 1
+            entry = {
+                "status": "removed",
+                "score": 0.0,
+                "old_block_id": bid,
+                "new_block_id": None,
+                "kind": ob.get("kind"),
+                "old_title": ob.get("title") or "",
+                "new_title": "",
+                "old_text": ob.get("text") or "",
+                "new_text": "",
+                "gone": is_gone,
+            }
+            items.append(entry)
+            if is_gone:
+                counts["gone"] += 1
+                gone_blocks.append(entry)
+
+    for ni, nb in enumerate(new_list):
+        if ni not in used_new:
+            counts["added"] += 1
+            items.append({
+                "status": "added",
+                "score": 0.0,
+                "old_block_id": None,
+                "new_block_id": nb.get("block_id"),
+                "kind": nb.get("kind"),
+                "old_title": "",
+                "new_title": nb.get("title") or "",
+                "old_text": "",
+                "new_text": nb.get("text") or "",
+                "gone": False,
+            })
+
+    return {
+        "counts": counts,
+        "items": items,
+        "gone_blocks": gone_blocks,
+    }

@@ -16,6 +16,7 @@ from agents_reports.bridge import DEFAULT_HOST, DEFAULT_PORT, run_server
 from agents_reports.compiler import (
     atomic_write_text,
     cmd_doctor_anchors,
+    cmd_export_standalone,
     cmd_init,
     cmd_inspect,
     cmd_publish,
@@ -203,6 +204,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--check-anchors", action="store_true", help="Dry-run reviewing bundles and check comment block_id anchors")
     p_doc.add_argument("--reports-dir", default="")
 
+    p_exp = sub.add_parser("export", help="Export a self-contained single-file HTML report")
+    p_exp.add_argument("bundle_id")
+    p_exp.add_argument("--standalone", action="store_true", default=True, help="Emit self-contained zero-exfiltration HTML")
+    p_exp.add_argument("--redact", action="store_true", help="Strip local paths, session IDs, and private metadata")
+    p_exp.add_argument("--out", default="", help="Output HTML path")
+    p_exp.add_argument("--reports-dir", default="")
+    p_exp.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
+
     p_srv = sub.add_parser("serve", help="Run local 127.0.0.1 bridge for live persistence & /md editing")
     p_srv.add_argument("--reports-dir", default="", help="Root directory for compiled reports (default: ./reports)")
     p_srv.add_argument("--allow-dir", action="append", default=[], help="Additional allowlisted directory for /md viewing/editing (repeatable)")
@@ -317,6 +326,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "doctor":
         rc, res = cmd_doctor_anchors(paths)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return rc
+
+    if args.cmd == "export":
+        rc, res = cmd_export_standalone(
+            bundle_id=args.bundle_id,
+            paths=paths,
+            out_path=args.out or None,
+            redact=args.redact,
+            locale=args.locale or None,
+        )
+        (sys.stderr if rc else sys.stdout).write(json.dumps(res, ensure_ascii=False) + "\n")
         return rc
 
     return 1

@@ -524,5 +524,58 @@
     else if (e.key === "-") { e.preventDefault(); stepScale(-1); }
   });
 
+  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
+  function initMdSseBus() {
+    if (!isHttp || !bridgeToken || typeof EventSource === "undefined") return;
+    const isDormant = () => {
+      try {
+        const obj = JSON.parse(localStorage.getItem(SSE_DORMANT_KEY) || "null");
+        return Boolean(obj && obj.origin === location.origin && obj.token === bridgeToken);
+      } catch (_) { return false; }
+    };
+    const markDormant = () => {
+      try { localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: bridgeToken, ts: Date.now() })); } catch (_) {}
+    };
+    if (isDormant()) return;
+    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
+    const onBus = (type, payload) => {
+      if (type === "md_updated" && payload && payload.path === CFG.path && !isDirty && !document.body.classList.contains("md-editing")) {
+        window.location.reload();
+      }
+    };
+    if (bc) bc.onmessage = (ev) => { if (ev.data && ev.data.type) onBus(ev.data.type, ev.data.payload); };
+    const runLeader = () => new Promise((resolve) => {
+      if (isDormant()) { resolve(); return; }
+      const es = new EventSource("/api/events");
+      let closed = false;
+      const done = (dormant, reason) => {
+        if (closed) return;
+        closed = true;
+        try { es.close(); } catch (_) {}
+        if (dormant) {
+          markDormant();
+          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: bridgeToken } });
+        }
+        resolve();
+      };
+      es.addEventListener("md_updated", (e) => {
+        let data = {};
+        try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+        onBus("md_updated", data);
+        if (bc) bc.postMessage({ type: "md_updated", payload: data });
+      });
+      es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
+      es.addEventListener("evicted", () => done(true, "evicted"));
+      es.onerror = () => done(true, "idle-shutdown");
+      window.addEventListener("pagehide", () => done(false), { once: true });
+    });
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
+    } else {
+      runLeader();
+    }
+  }
+
   renderMermaidBlocks();
+  initMdSseBus();
 })();

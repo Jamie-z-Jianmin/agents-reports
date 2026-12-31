@@ -102,6 +102,21 @@ EN_STRINGS: Dict[str, str] = {
     "reload_disk": "Reload from Disk",
     "force_overwrite": "Force Overwrite",
     "mermaid_fallback": "Mermaid renderer unavailable; showing diagram source.",
+    "bridge_dormant": "Bridge dormant",
+    "new_version_badge": "NEW",
+    "still_to_judge_title": "Still to Judge",
+    "approve_all": "Approve All",
+    "stj_changed": "Changed: verify",
+    "stj_unchanged": "Unchanged: check if missed",
+    "stj_gone": "Block deleted (gone)",
+    "orphan_marks_title": "Detached Highlights",
+    "detached_pending_toast": "Saved & wrote review_patch.md; copied inspect command",
+    "diff_compare_lbl": "Compare",
+    "diff_added": "Added",
+    "diff_modified": "Modified",
+    "diff_unchanged": "Unchanged",
+    "diff_removed": "Removed",
+    "diff_gone": "Gone",
 }
 
 ZH_HANT_STRINGS: Dict[str, str] = {
@@ -203,6 +218,21 @@ ZH_HANT_STRINGS: Dict[str, str] = {
     "reload_disk": "從磁碟重載",
     "force_overwrite": "強制覆寫",
     "mermaid_fallback": "Mermaid 渲染器不可用，改以原始碼顯示。",
+    "bridge_dormant": "本地橋接已休眠",
+    "new_version_badge": "新版",
+    "still_to_judge_title": "待覆核清單",
+    "approve_all": "全部核可",
+    "stj_changed": "內容已更新，請覆核",
+    "stj_unchanged": "未變動，請確認是否遺漏",
+    "stj_gone": "原段落已刪除 (gone)",
+    "orphan_marks_title": "原標記段落已更動",
+    "detached_pending_toast": "已存檔並寫入 review_patch.md，已複製審閱指令",
+    "diff_compare_lbl": "比對版本",
+    "diff_added": "新增",
+    "diff_modified": "修改",
+    "diff_unchanged": "未變動",
+    "diff_removed": "移除",
+    "diff_gone": "已刪除待確認",
 }
 
 

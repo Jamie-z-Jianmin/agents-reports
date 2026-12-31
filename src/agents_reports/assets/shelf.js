@@ -31,6 +31,13 @@
   const LKEY = "ar-shelf-layout";
   const SKEY = "ar-tree-collapsed";
   const TKEY = "ar-color-scheme";
+  const OPENED_KEY = "ar-opened-versions";
+  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
+  const readOpenedMap = () => {
+    try { const raw = localStorage.getItem(OPENED_KEY); return raw ? (JSON.parse(raw) || {}) : {}; } catch (_) { return {}; }
+  };
+  let openedVersions = readOpenedMap();
+  const isUnopened = (b) => isActiveReport(b) && Number(b.latest || 1) > Number(openedVersions[b.bundle_id] || 0);
   let initLayout = "grid";
   try { const saved = localStorage.getItem(LKEY); if (saved === "grid" || saved === "list") initLayout = saved; } catch (_) {}
   const bridgeMetaTok = document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]');
@@ -149,9 +156,10 @@
     const s = sessOf(b);
     const isRev = isActiveReport(b);
     const badge = statusBadgeHtml(b);
+    const newBadge = isUnopened(b) ? `<span class="new-ver-badge">${esc(tr("new_version_badge", "NEW"))} v${b.latest}</span>` : "";
     const ts = fmtDateTime(b.updated_at || b.date);
     return `<a class="shelf-card" href="${esc(b.view_href)}">
-      <div class="shelf-card-top">${isRev ? badge : ""}<span class="meta-chip">#${esc(s.session_short || "main")}</span><span class="meta-chip">v${b.latest}</span>${!isRev ? badge : ""}</div>
+      <div class="shelf-card-top">${isRev ? badge : ""}${newBadge}<span class="meta-chip">#${esc(s.session_short || "main")}</span><span class="meta-chip">v${b.latest}</span>${!isRev ? badge : ""}</div>
       <h3>${esc(b.title)}</h3>
       <p class="shelf-card-desc">${esc((b.tldr && b.tldr[0]) || shortWs(b.workspace_path))}</p>
       <div class="shelf-card-foot"><span>${esc(ts)} · ${esc(b.project)}</span><span class="circle-arrow" aria-hidden="true">→</span></div>
@@ -162,10 +170,11 @@
     const s = sessOf(b);
     const isRev = isActiveReport(b);
     const badge = statusBadgeHtml(b);
+    const newBadge = isUnopened(b) ? `<span class="new-ver-badge">${esc(tr("new_version_badge", "NEW"))} v${b.latest}</span>` : "";
     const ts = fmtDateTime(b.updated_at || b.date);
     return `<a class="shelf-list-row" href="${esc(b.view_href)}">
       <div class="shelf-list-main">
-        <div class="shelf-list-head">${isRev ? badge : ""}<span class="meta-chip">#${esc(s.session_short || "main")}</span><span class="meta-chip">v${b.latest}</span><span class="shelf-list-title">${esc(b.title)}</span></div>
+        <div class="shelf-list-head">${isRev ? badge : ""}${newBadge}<span class="meta-chip">#${esc(s.session_short || "main")}</span><span class="meta-chip">v${b.latest}</span><span class="shelf-list-title">${esc(b.title)}</span></div>
         <div class="shelf-list-desc">${esc((b.tldr && b.tldr[0]) || shortWs(b.workspace_path))}</div>
       </div>
       <div class="shelf-list-right">${!isRev ? badge : ""}<span>${esc(b.project)}</span><span>${esc(ts)}</span><span class="circle-arrow" aria-hidden="true">→</span></div>
@@ -595,11 +604,60 @@
     syncThemeTitle();
   });
   window.addEventListener("storage", (ev) => {
+    if (ev.key === OPENED_KEY) { openedVersions = readOpenedMap(); renderBoard(); return; }
     if (ev.key !== TKEY) return;
     metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
     syncThemeTitle();
   });
 
+  function initShelfSseBus() {
+    if (!BRIDGE_TOKEN || !(window.location.protocol === "http:" || window.location.protocol === "https:") || typeof EventSource === "undefined") return;
+    const isDormant = () => {
+      try {
+        const obj = JSON.parse(localStorage.getItem(SSE_DORMANT_KEY) || "null");
+        return Boolean(obj && obj.origin === location.origin && obj.token === BRIDGE_TOKEN);
+      } catch (_) { return false; }
+    };
+    const markDormant = () => {
+      try { localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: BRIDGE_TOKEN, ts: Date.now() })); } catch (_) {}
+    };
+    if (isDormant()) return;
+    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
+    const onBus = (type) => {
+      if (type === "shelf_updated" || type === "bundle_updated") {
+        if (!st.q.trim()) window.location.reload();
+      }
+    };
+    if (bc) bc.onmessage = (ev) => { if (ev.data && ev.data.type) onBus(ev.data.type); };
+    const runLeader = () => new Promise((resolve) => {
+      if (isDormant()) { resolve(); return; }
+      const es = new EventSource("/api/events");
+      let closed = false;
+      const done = (dormant, reason) => {
+        if (closed) return;
+        closed = true;
+        try { es.close(); } catch (_) {}
+        if (dormant) {
+          markDormant();
+          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: BRIDGE_TOKEN } });
+        }
+        resolve();
+      };
+      es.addEventListener("shelf_updated", () => { onBus("shelf_updated"); if (bc) bc.postMessage({ type: "shelf_updated" }); });
+      es.addEventListener("bundle_updated", () => { onBus("bundle_updated"); if (bc) bc.postMessage({ type: "bundle_updated" }); });
+      es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
+      es.addEventListener("evicted", () => done(true, "evicted"));
+      es.onerror = () => done(true, "idle-shutdown");
+      window.addEventListener("pagehide", () => done(false), { once: true });
+    });
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
+    } else {
+      runLeader();
+    }
+  }
+
   renderAll();
   if (HAS_MD_BRIDGE) refreshRecentMdDocs();
+  initShelfSseBus();
 })();

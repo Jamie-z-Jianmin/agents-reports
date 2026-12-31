@@ -863,6 +863,63 @@
   .md-recent-item.is-active { background: var(--bg-pill-active); color: var(--accent-ink); font-weight: 600; }
   .md-recent-title { font-size: 0.84rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .md-recent-sub { font-size: 0.72rem; color: var(--text-muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Wave 2: Still-to-Judge, Orphan Marks, Block Diff, Unopened Badge */
+  .still-to-judge, .orphan-marks-strip {
+    margin: 0 0 18px; padding: 12px 16px; border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle); background: var(--bg-subtle);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .still-to-judge.has-gone { border-color: var(--status-danger-fg); }
+  .stj-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .stj-title { font-size: var(--text-sm); font-weight: 600; color: var(--ink-heading); display: inline-flex; align-items: center; gap: 8px; }
+  .stj-list { display: flex; flex-direction: column; gap: 6px; }
+  .stj-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: var(--radius-sm); background: var(--bg-surface);
+    border: 1px solid var(--border-subtle); font-size: var(--text-sm);
+  }
+  .stj-item.is-done { opacity: 0.62; }
+  .stj-item-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+  .stj-item-left label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
+  .stj-item-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+  .stj-tag, .gone-badge, .new-ver-badge {
+    display: inline-flex; align-items: center; padding: 1px 8px; border-radius: var(--radius-pill);
+    font-size: var(--text-2xs); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+  }
+  .stj-tag.is-changed { background: var(--status-ok-bg); color: var(--status-ok-fg); }
+  .stj-tag.is-unchanged { background: var(--status-review-bg); color: var(--status-review-fg); }
+  .stj-tag.is-gone, .gone-badge { background: var(--status-danger-bg); color: var(--status-danger-fg); }
+  .new-ver-badge { background: var(--accent-soft); color: var(--accent-ink); letter-spacing: 0.02em; }
+  .orphan-mark-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 6px 10px; border-radius: var(--radius-sm); background: var(--bg-surface);
+    border: 1px solid var(--border-subtle); font-size: var(--text-sm);
+  }
+  .orphan-mark-quote { color: var(--text-secondary); font-style: italic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diff-picker-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 14px; padding: 10px 14px; border-radius: var(--radius-sm);
+    background: var(--bg-subtle); border: 1px solid var(--border-subtle);
+  }
+  .diff-picker-controls { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-sm); }
+  .diff-picker-controls select {
+    padding: 4px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+    background: var(--bg-surface); color: var(--ink-heading); font-size: var(--text-sm);
+  }
+  .diff-summary-pills { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .diff-block-card {
+    margin-bottom: 12px; padding: 12px 14px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle); background: var(--bg-surface);
+  }
+  .diff-block-card.is-gone { border-color: var(--status-danger-fg); }
+  .diff-block-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  .diff-block-title { font-size: var(--text-sm); font-weight: 600; color: var(--ink-heading); }
+  .diff-excerpt {
+    margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono);
+    font-size: var(--text-xs); line-height: 1.55; color: var(--text-secondary);
+    max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-subtle);
+  }
 }
 @layer syntax {
   /* Pygments .hl-* classes + legacy .hl.* compatibility */

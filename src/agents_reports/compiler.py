@@ -27,6 +27,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+from agents_reports.diff_engine import diff_blocks_ir, extract_blocks_ir
 from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks
 from agents_reports.i18n import get_strings, normalize_locale
 from agents_reports.markdown_engine import compile_markdown, slugify
@@ -651,6 +652,37 @@ def _render_details_html(title: str, inner_lines: List[str]) -> str:
     )
 
 
+def _validate_viz_ab_lines(title: str, lines: List[str]) -> Optional[str]:
+    panels: List[List[str]] = []
+    cur: Optional[List[str]] = None
+    in_meta = False
+    meta_rows = 0
+    for raw in lines:
+        s = raw.strip()
+        if s == "===":
+            in_meta = True
+            cur = None
+            continue
+        if in_meta:
+            if ":" in s and s.split(":", 1)[0].strip() and s.split(":", 1)[1].strip():
+                meta_rows += 1
+            continue
+        if s == "---":
+            cur = None
+            continue
+        if s.startswith("### "):
+            cur = []
+            panels.append(cur)
+            continue
+        if cur is not None and s:
+            cur.append(s)
+    if len(panels) < 2 or not panels[0] or not panels[1]:
+        return f"viz-ab '{title or 'untitled'}' requires at least 2 non-empty comparison panes."
+    if in_meta and meta_rows == 0:
+        return f"viz-ab '{title or 'untitled'}' has empty '===' metadata section."
+    return None
+
+
 def preprocess_markdown(raw_md: str) -> Dict[str, Any]:
     """Extract frontmatter, cockpit viz, decisions, and details into trusted slots."""
     fm, body = parse_frontmatter(raw_md)
@@ -659,6 +691,7 @@ def preprocess_markdown(raw_md: str) -> Dict[str, Any]:
     cockpit_viz_html: List[str] = []
     decisions: List[Dict[str, Any]] = []
     slots: Dict[str, str] = {}
+    strict_issues: List[str] = []
     cleaned_lines: List[str] = []
     in_spec = False
     slot_idx = 0
@@ -688,6 +721,9 @@ def preprocess_markdown(raw_md: str) -> Dict[str, Any]:
             elif vtype == "flow":
                 rendered = _render_viz_flow_html(vtitle, buf)
             elif vtype == "ab":
+                ab_err = _validate_viz_ab_lines(vtitle, buf)
+                if ab_err:
+                    strict_issues.append(ab_err)
                 rendered = _render_viz_ab_html(vtitle, vmode, buf)
             else:
                 rendered = _render_viz_compare_html(vtitle, buf)
@@ -786,10 +822,46 @@ def preprocess_markdown(raw_md: str) -> Dict[str, Any]:
         "cockpit_viz_html": cockpit_viz_html,
         "decisions": decisions,
         "slots": slots,
+        "strict_issues": strict_issues,
         "clean_md": "\n".join(cleaned_lines).strip() + "\n",
         "prose_chars": prose_chars,
         "abridgement_warning": bool(decisions and prose_chars < 500),
     }
+
+
+def _audit_version_images(clean_md: str, version_dir: Path, bundle_id: str, vnum: int) -> List[str]:
+    """Deterministic image audit: missing file, 0-byte, magic-bytes mismatch, and duplicate SHA-256 within same version."""
+    issues: List[str] = []
+    seen_sha: Dict[str, str] = {}
+    for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", clean_md or ""):
+        ref = m.group(1).strip()
+        if not ref or ref.startswith(("http://", "https://", "data:", "blob:")):
+            continue
+        rel_clean = urllib.parse.unquote(ref.split("#", 1)[0].split("?", 1)[0])
+        local_img = (version_dir / rel_clean).resolve()
+        if not local_img.is_file():
+            local_img = (version_dir / "assets" / Path(rel_clean).name).resolve()
+        if not local_img.is_file():
+            issues.append(f"[WARN] {bundle_id} v{vnum}: missing local image '{ref}'")
+            continue
+        raw = local_img.read_bytes()
+        if len(raw) == 0:
+            issues.append(f"[WARN] {bundle_id} v{vnum}: 0-byte empty image '{ref}'")
+            continue
+        ext = local_img.suffix.lower()
+        if ext == ".svg":
+            if b"<svg" not in raw[:1024].lower():
+                issues.append(f"[WARN] {bundle_id} v{vnum}: invalid SVG header in '{ref}'")
+        elif detect_image_meta(raw) is None:
+            issues.append(f"[WARN] {bundle_id} v{vnum}: invalid image magic bytes in '{ref}'")
+        digest = sha256_bytes(raw)
+        if digest in seen_sha:
+            issues.append(
+                f"[WARN] {bundle_id} v{vnum}: duplicate image SHA-256 ({digest[:10]}) reused by '{ref}' and '{seen_sha[digest]}'"
+            )
+        else:
+            seen_sha[digest] = ref
+    return issues
 
 
 def compile_report_body(
@@ -1229,6 +1301,26 @@ def render_bundle_view_html(
             warnings.append(
                 f"[WARN] {meta['bundle_id']} v{vnum}: contains decisions but prose has only {pre['prose_chars']} chars (< 500)."
             )
+        if vnum == latest_v:
+            for si in pre.get("strict_issues") or []:
+                warnings.append(f"[WARN] {meta['bundle_id']} v{vnum}: {si}")
+            warnings.extend(_audit_version_images(pre["clean_md"], vdir, str(meta.get("bundle_id") or ""), vnum))
+            if meta.get("status") == "sealed":
+                recorded_decs = comments_obj.get("decisions") or {}
+                unresolved_decs = [d["id"] for d in (pre.get("decisions") or []) if d.get("id") and d["id"] not in recorded_decs]
+                open_cnt = sum(
+                    1
+                    for c in (comments_obj.get("comments") or [])
+                    if ((c.get("events") or [{}])[-1].get("state") != "resolved")
+                )
+                if unresolved_decs:
+                    warnings.append(
+                        f"[WARN] {meta['bundle_id']} v{vnum}: cannot publish sealed with unresolved decisions: {', '.join(unresolved_decs)}"
+                    )
+                if open_cnt > 0:
+                    warnings.append(
+                        f"[WARN] {meta['bundle_id']} v{vnum}: cannot publish sealed with {open_cnt} open comment(s)"
+                    )
         body_html, headings, has_mermaid = compile_report_body(
             clean_md=pre["clean_md"],
             slots=pre["slots"],
@@ -1236,6 +1328,12 @@ def render_bundle_view_html(
             version_num=vnum,
             asset_pool=asset_pool,
             qlmd_bin=qlmd_bin,
+        )
+        blocks_ir = extract_blocks_ir(
+            raw_md,
+            frontmatter=pre["frontmatter"],
+            decisions=pre["decisions"],
+            headings=headings,
         )
         if has_mermaid:
             any_mermaid = True
@@ -1249,12 +1347,39 @@ def render_bundle_view_html(
             "cockpit_viz_html": pre["cockpit_viz_html"],
             "decisions": pre["decisions"],
             "headings": headings,
+            "blocks_ir": blocks_ir,
             "body_html": body_html,
             "has_mermaid": has_mermaid,
             "prose_chars": pre["prose_chars"],
             "abridgement_warning": pre["abridgement_warning"],
             "report_md": raw_md,
         }
+
+    latest_diff: Optional[Dict[str, Any]] = None
+    if len(embed_v_nums) >= 2:
+        prev_vnum = embed_v_nums[-2]
+        old_ir = (compiled_versions.get(f"v{prev_vnum}") or {}).get("blocks_ir") or []
+        new_ir = (compiled_versions.get(f"v{latest_v}") or {}).get("blocks_ir") or []
+        ann_ids: set[str] = set()
+        ann_quotes: Dict[str, List[str]] = {}
+        for c in comments_obj.get("comments") or []:
+            evs = c.get("events") or []
+            if (evs[-1].get("state") if evs else "") != "resolved":
+                blk = str(c.get("block_id") or "")
+                if blk:
+                    ann_ids.add(blk)
+                    if c.get("quote"):
+                        ann_quotes.setdefault(blk, []).append(str(c["quote"]))
+        for mk in comments_obj.get("marks") or []:
+            blk = str(mk.get("block_id") or "")
+            if blk:
+                ann_ids.add(blk)
+                qtxt = str(mk.get("exact") or mk.get("text") or "")
+                if qtxt:
+                    ann_quotes.setdefault(blk, []).append(qtxt)
+        latest_diff = diff_blocks_ir(old_ir, new_ir, annotated_block_ids=ann_ids, annotated_quotes=ann_quotes)
+        latest_diff["from_v"] = prev_vnum
+        latest_diff["to_v"] = latest_v
 
     mermaid_script_tag = ""
     if any_mermaid:
@@ -1294,6 +1419,7 @@ def render_bundle_view_html(
         "applied_event_uids": _collect_event_uids(comments_obj),
         "versions": compiled_versions,
         "older_versions": older_versions,
+        "latest_diff": latest_diff,
     }
 
     latest_v_obj = compiled_versions.get(f"v{latest_v}") or {}
@@ -1826,6 +1952,7 @@ def _build_bundle_catalog_entry(
         "workspace_path": ws_path,
         "date": meta.get("date") or bdir.name[:10],
         "updated_at": latest_vmeta.get("created_at") or meta.get("date") or "",
+        "latest_version_published_at": latest_vmeta.get("created_at") or meta.get("date") or "",
         "slug": meta.get("slug") or bdir.name[11:],
         "title": fm.get("title") or meta.get("slug") or bid,
         "tldr": (fm.get("tldr") or [])[:2],
@@ -2521,4 +2648,216 @@ def cmd_doctor_anchors(paths: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         "ok": not mismatches,
         "checked_reviewing_bundles": checked,
         "mismatches": mismatches,
+    }
+
+
+def write_review_patch_md(
+    bundle_dir: Path,
+    meta: Dict[str, Any],
+    comments_obj: Dict[str, Any],
+    inspect_cmd: str,
+) -> Path:
+    """Write a concise, high-signal detached continuation prompt to v<latest>/review_patch.md."""
+    latest = int(meta.get("latest") or 1)
+    vdir = bundle_dir / f"v{latest}"
+    vdir.mkdir(parents=True, exist_ok=True)
+    out_path = vdir / "review_patch.md"
+
+    open_comments: List[Dict[str, Any]] = []
+    for c in comments_obj.get("comments") or []:
+        evs = c.get("events") or []
+        if (evs[-1].get("state") if evs else "") != "resolved":
+            open_comments.append(c)
+
+    lines = [
+        f"# Detached Review Patch ({meta.get('bundle_id')} · v{latest})",
+        "",
+        f"- **Status**: `{meta.get('status') or 'reviewing'}`",
+        f"- **Generated**: `{now_iso()}`",
+        f"- **Inspect Command**: `{inspect_cmd}`",
+        "",
+    ]
+    decs = comments_obj.get("decisions") or {}
+    if decs:
+        lines.append("## Decisions")
+        for dk, dv in sorted(decs.items()):
+            lines.append(f"- `{dk}`: **{dv}**")
+        lines.append("")
+    if open_comments:
+        lines.append(f"## Open Comments ({len(open_comments)})")
+        for c in open_comments:
+            evs = c.get("events") or []
+            note = str(evs[0].get("note") if evs else "").strip()
+            lines.append(f"- **{c.get('short_id')}** (`{c.get('block_id')}`, @{c.get('assignee')}): {note}")
+            if c.get("quote"):
+                lines.append(f"  > {str(c['quote']).strip()}")
+            for a in c.get("attachments") or []:
+                if isinstance(a, dict) and a.get("path"):
+                    lines.append(f"  - Attachment: `{a['path']}`")
+        lines.append("")
+    atomic_write_text(out_path, "\n".join(lines).rstrip() + "\n")
+    return out_path
+
+
+_REDACT_HOME_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\")
+_EXPORT_SCRIPT_RE = re.compile(r"<script(\b[^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
+
+
+def _build_standalone_csp(html_doc: str) -> str:
+    """Compute exact SHA-256 hashes for inline scripts so standalone exports need zero script unsafe-inline."""
+    hashes: List[str] = []
+    for m in _EXPORT_SCRIPT_RE.finditer(html_doc):
+        attrs = m.group(1) or ""
+        if re.search(r"\bsrc\s*=", attrs, re.IGNORECASE):
+            continue
+        if re.search(r"\btype\s*=\s*[\"']application/json[\"']", attrs, re.IGNORECASE):
+            continue
+        digest = base64.b64encode(hashlib.sha256(m.group(2).encode("utf-8")).digest()).decode("ascii")
+        tok = f"'sha256-{digest}'"
+        if tok not in hashes:
+            hashes.append(tok)
+    script_src = "script-src " + (" ".join(hashes) if hashes else "'none'")
+    return (
+        "default-src 'none'; "
+        f"{script_src}; "
+        "style-src 'unsafe-inline'; "
+        "img-src data: blob:; "
+        "connect-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none'"
+    )
+
+
+def _redact_string(raw: str) -> str:
+    return _REDACT_HOME_RE.sub("~/", raw or "")
+
+
+def _shift_iso_to_pseudo_utc(ts_str: str) -> str:
+    s = (ts_str or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return s[:10]
+
+
+def cmd_export_standalone(
+    *,
+    bundle_id: str,
+    paths: Dict[str, Any],
+    out_path: Optional[str] = None,
+    redact: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Export a zero-dependency single-file HTML report with strict CSP and optional allowlist redaction."""
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+    bdir = validate_bundle_id(bundle_id, paths["reports_root"])
+    if bdir is None or not (bdir / "meta.json").is_file():
+        return 1, {"ok": False, "error": f"Invalid or missing bundle_id: {bundle_id}"}
+
+    meta_raw = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+    comments_raw = load_comments(bdir, bundle_id)
+
+    # Allowlist projection of meta & comments
+    meta_proj: Dict[str, Any] = {
+        "schema": SCHEMA_META,
+        "bundle_id": str(meta_raw.get("bundle_id") or bundle_id),
+        "project": "shared" if redact else str(meta_raw.get("project") or bdir.parent.name),
+        "workspace_path": "~/workspace" if redact else str(meta_raw.get("workspace_path") or ""),
+        "date": str(meta_raw.get("date") or bdir.name[:10]),
+        "slug": str(meta_raw.get("slug") or bdir.name[11:]),
+        "status": str(meta_raw.get("status") or "reviewing"),
+        "latest": int(meta_raw.get("latest") or 1),
+        "active_session": (
+            {"agent": "agent", "session_id": "redacted", "session_short": "pub", "session_title": "Standalone Export", "resume_cmd": ""}
+            if redact
+            else dict(meta_raw.get("active_session") or {})
+        ),
+        "versions": {},
+    }
+    for vk, vm in (meta_raw.get("versions") or {}).items():
+        if not isinstance(vm, dict):
+            continue
+        ts_val = str(vm.get("created_at") or "")
+        meta_proj["versions"][vk] = {
+            "created_at": _shift_iso_to_pseudo_utc(ts_val) if redact else ts_val,
+            "author": "agent" if redact else str(vm.get("author") or "agent"),
+            "delta": [_redact_string(str(d)) for d in (vm.get("delta") or [])] if redact else list(vm.get("delta") or []),
+            "session": meta_proj["active_session"],
+        }
+
+    comments_proj: Dict[str, Any] = {
+        "schema": SCHEMA_COMMENTS,
+        "bundle_id": meta_proj["bundle_id"],
+        "owner_seq": int(comments_raw.get("owner_seq") or 1),
+        "decisions": dict(comments_raw.get("decisions") or {}),
+        "comments": [],
+        "marks": [],
+        "applied_event_uids": [],
+    }
+    if not redact:
+        comments_proj["comments"] = list(comments_raw.get("comments") or [])
+        comments_proj["marks"] = list(comments_raw.get("marks") or [])
+    else:
+        for c in comments_raw.get("comments") or []:
+            evs = [
+                {
+                    "ts": _shift_iso_to_pseudo_utc(str(ev.get("ts") or "")),
+                    "state": str(ev.get("state") or "open"),
+                    "actor": "reviewer",
+                    "note": _redact_string(str(ev.get("note") or "")),
+                }
+                for ev in (c.get("events") or [])
+            ]
+            comments_proj["comments"].append({
+                "short_id": str(c.get("short_id") or ""),
+                "uid": str(c.get("uid") or ""),
+                "block_id": str(c.get("block_id") or "blk-tldr"),
+                "assignee": "agent",
+                "quote": _redact_string(str(c.get("quote") or "")),
+                "events": evs,
+            })
+
+    html_doc, _warnings = render_bundle_view_html(
+        bdir,
+        meta_proj,
+        comments_proj,
+        qlmd_bin=paths.get("qlmd_bin"),
+        demo_mode=True,
+        paths=None,
+        hooks=DefaultBridgeHooks(),
+        locale=eff_locale,
+    )
+
+    # Strip all external script tags (catalog.js & _vendor/mermaid.min.js) and local asset src refs
+    html_doc = re.sub(r'\s*<script[^>]+src="\.\./\.\./catalog\.js"[^>]*></script>', "", html_doc)
+    html_doc = re.sub(r'\s*<script[^>]+data-mermaid-vendor="1"[^>]*></script>', "", html_doc)
+    html_doc = re.sub(r'\s+data-local-src="[^"]*"', "", html_doc)
+
+    if redact:
+        html_doc = _redact_string(html_doc)
+        leaked = _REDACT_HOME_RE.search(html_doc)
+        if leaked:
+            return 2, {"ok": False, "error": f"Redaction check failed: residual local path '{leaked.group(0)}'"}
+
+    # Inject strict single-file zero-exfiltration <meta> CSP (with exact SHA-256 script hashes) + referrer policy
+    csp_val = _build_standalone_csp(html_doc)
+    csp_meta = (
+        f'  <meta http-equiv="Content-Security-Policy" content="{csp_val}">\n'
+        '  <meta name="referrer" content="no-referrer">\n'
+    )
+    html_doc = html_doc.replace('<meta name="color-scheme" content="light dark">\n', '<meta name="color-scheme" content="light dark">\n' + csp_meta, 1)
+
+    dest = Path(out_path).expanduser().resolve() if out_path else (bdir / f"{meta_proj['slug']}.standalone.html")
+    atomic_write_text(dest, html_doc)
+    return 0, {
+        "ok": True,
+        "bundle_id": bundle_id,
+        "out": str(dest),
+        "bytes": dest.stat().st_size,
+        "redacted": bool(redact),
     }
