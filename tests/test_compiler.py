@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 from unittest import mock
@@ -14,15 +15,15 @@ from agents_reports.markdown_engine import compile_markdown
 
 
 def _extract_baked_state(view_html: str) -> dict:
-    marker = "window.__BAKED_STATE__ = "
-    raw = view_html.split(marker, 1)[1].split(";\n", 1)[0]
-    return json.loads(raw)
+    m = re.search(r'<script\s+type="application/json"\s+id="ar-baked-state">([\s\S]*?)</script>', view_html)
+    assert m is not None, "Missing ar-baked-state JSON script"
+    return json.loads(m.group(1))
 
 
 def _extract_asset_pool(view_html: str) -> dict:
-    marker = "window.__ASSET_POOL__ = "
-    raw = view_html.split(marker, 1)[1].split(";\n", 1)[0]
-    return json.loads(raw)
+    m = re.search(r'<script\s+type="application/json"\s+id="ar-asset-pool">([\s\S]*?)</script>', view_html)
+    assert m is not None, "Missing ar-asset-pool JSON script"
+    return json.loads(m.group(1))
 
 
 def test_ast_headings_no_h3_h2_h3_swallow_and_code_fence_safe() -> None:

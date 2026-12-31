@@ -146,7 +146,7 @@ def test_html_security_headers_svg_sandbox_and_scoped_token_injection(tmp_path: 
         assert st3 == 200
         assert token.encode() not in data3
         assert b"ar-bridge-token" not in data3
-        assert lh3.get("content-security-policy") == "sandbox; default-src 'none'"
+        assert lh3.get("content-security-policy") == "sandbox; default-src 'none'; frame-ancestors 'none'"
         assert "attachment" in lh3.get("content-disposition", "").lower()
 
         # 3b. Sensitive directories (.git) inside reports_root are blocked (403, no existence oracle)
@@ -159,7 +159,7 @@ def test_html_security_headers_svg_sandbox_and_scoped_token_injection(tmp_path: 
         )
         lh4 = {k.lower(): v for k, v in hdrs4.items()}
         assert st4 == 200
-        assert lh4.get("content-security-policy") == "sandbox; default-src 'none'"
+        assert lh4.get("content-security-policy") == "sandbox; default-src 'none'; frame-ancestors 'none'"
         assert "attachment" in lh4.get("content-disposition", "").lower()
     finally:
         srv.shutdown()
@@ -210,7 +210,7 @@ def test_workspace_allowlist_and_md_asset_confinement(tmp_path: Path) -> None:
         q_svg_ok = urllib.parse.urlencode({"doc": str(ok_md), "src": "./icon.svg"})
         st_svg, hdrs_svg, _ = _raw_http(port, "GET", f"/api/md/asset?{q_svg_ok}", headers={"Host": f"127.0.0.1:{port}"})
         assert st_svg == 200
-        assert {k.lower(): v for k, v in hdrs_svg.items()}.get("content-security-policy") == "sandbox; default-src 'none'"
+        assert {k.lower(): v for k, v in hdrs_svg.items()}.get("content-security-policy") == "sandbox; default-src 'none'; frame-ancestors 'none'"
 
         # 5. /api/md/asset blocks ../ escape, absolute path, and file:// URI!
         for bad_src in [

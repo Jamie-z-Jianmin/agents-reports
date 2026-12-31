@@ -15,6 +15,7 @@ from agents_reports import __version__
 from agents_reports.bridge import DEFAULT_HOST, DEFAULT_PORT, run_server
 from agents_reports.compiler import (
     atomic_write_text,
+    cmd_doctor_anchors,
     cmd_init,
     cmd_inspect,
     cmd_publish,
@@ -166,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--no-ingest", action="store_true")
     p_pub.add_argument("--demo", action="store_true", help="Build static demo showcase (modal preview, synthetic paths)")
     p_pub.add_argument("--qlmd", action="store_true", help="Optional macOS qlmarkdown_cli fast-path")
+    p_pub.add_argument("--force-recompile-sealed", action="store_true", help="Override sealed/voided freeze guard")
+    p_pub.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
 
     p_ins = sub.add_parser("inspect", help="Ingest Downloads patches and print open review items")
     p_ins.add_argument("bundle_id")
@@ -194,6 +197,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx = sub.add_parser("rebuild-index", help="Rebuild catalog.js and index.html from all meta.json")
     p_idx.add_argument("--reports-dir", default="")
     p_idx.add_argument("--demo", action="store_true", help="Build static demo shelf with synthetic paths")
+    p_idx.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
+
+    p_doc = sub.add_parser("doctor", help="Audit active bundles for anchor integrity")
+    p_doc.add_argument("--check-anchors", action="store_true", help="Dry-run reviewing bundles and check comment block_id anchors")
+    p_doc.add_argument("--reports-dir", default="")
 
     p_srv = sub.add_parser("serve", help="Run local 127.0.0.1 bridge for live persistence & /md editing")
     p_srv.add_argument("--reports-dir", default="", help="Root directory for compiled reports (default: ./reports)")
@@ -260,6 +268,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             no_ingest=args.no_ingest,
             demo_mode=args.demo,
             use_qlmd=args.qlmd,
+            force_recompile_sealed=args.force_recompile_sealed,
+            locale=args.locale or None,
         )
         if rc != 0:
             sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
@@ -296,13 +306,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return rc
 
     if args.cmd == "rebuild-index":
-        cat = rebuild_global_shelf(paths, demo_mode=args.demo)
+        cat = rebuild_global_shelf(paths, demo_mode=args.demo, locale=args.locale or None)
         print(json.dumps({
             "ok": True,
             "bundles": len(cat["bundles"]),
             "index_html": str(paths["reports_root"] / "index.html"),
         }, ensure_ascii=False))
         return 0
+
+    if args.cmd == "doctor":
+        rc, res = cmd_doctor_anchors(paths)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return rc
 
     return 1
 

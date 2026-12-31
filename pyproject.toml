@@ -31,7 +31,7 @@ classifiers = [
 dependencies = [
   "markdown-it-py>=3.0",
   "mdit-py-plugins>=0.4",
-  "linkify-it-py>=2.0",
+  "linkify-it-py>=2.0,<3.0",
   "Pygments>=2.17",
   "nh3>=0.2.18",
 ]

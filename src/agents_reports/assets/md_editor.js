@@ -1,8 +1,17 @@
 (() => {
   "use strict";
-  const CFG = window.__AR_MD_CONFIG__ || {};
-  const metaTok = document.querySelector('meta[name="ar-bridge-token"]');
-  const metaPort = document.querySelector('meta[name="ar-bridge-port"]');
+  const _readJsonScript = (id, fallback) => {
+    const node = document.getElementById(id);
+    if (node && node.textContent) {
+      try { return JSON.parse(node.textContent); } catch (_) {}
+    }
+    return fallback;
+  };
+  const CFG = _readJsonScript("ar-md-config", window.__AR_MD_CONFIG__ || {});
+  const TOKEN_HEADER = CFG.bridgeTokenHeader || "X-AR-Token";
+  const META_PREFIX = CFG.bridgeMetaPrefix || "ar";
+  const metaTok = document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]');
+  const metaPort = document.querySelector(`meta[name="${META_PREFIX}-bridge-port"]`) || document.querySelector('meta[name="ar-bridge-port"]');
   const bridgeToken = (metaTok && metaTok.content) || CFG.editToken || "";
   const bridgePort = (metaPort && metaPort.content) || String(CFG.editPort || "");
   const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
@@ -40,9 +49,9 @@
     if (!nodes.length || typeof window.mermaid === "undefined") return;
     const dark = getEffectiveTheme() === "dark";
     nodes.forEach((el) => {
-      if (!el.dataset.mrmSrc) el.dataset.mrmSrc = el.textContent || "";
+      if (typeof el._mermaidSrc !== "string") el._mermaidSrc = el.textContent || "";
       el.removeAttribute("data-processed");
-      el.textContent = el.dataset.mrmSrc;
+      el.textContent = el._mermaidSrc;
     });
     const resolveColor = (cssVar) => {
       const probe = document.createElement("span");
@@ -101,6 +110,10 @@
       renderMermaidBlocks();
     }
   });
+  const _mqlDarkMd = window.matchMedia("(prefers-color-scheme: dark)");
+  if (_mqlDarkMd && typeof _mqlDarkMd.addEventListener === "function") {
+    _mqlDarkMd.addEventListener("change", () => { syncThemeTitle(); renderMermaidBlocks(); });
+  }
 
   const SCALES = [0.92, 1, 1.08, 1.16];
   const applyScale = (val) => {
@@ -214,7 +227,7 @@
   const loadRecentList = async () => {
     if (!isHttp || !bridgeToken) return;
     try {
-      const res = await fetch("/api/md/recent", { headers: { "X-AR-Token": bridgeToken } });
+      const res = await fetch("/api/md/recent", { headers: { [TOKEN_HEADER]: bridgeToken } });
       const data = await res.json();
       if (res.ok && data.ok && Array.isArray(data.docs)) {
         recentDocsCache = data.docs;
@@ -250,7 +263,7 @@
       try {
         const res = await fetch("/api/md/pin", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-AR-Token": bridgeToken },
+          headers: { "Content-Type": "application/json", [TOKEN_HEADER]: bridgeToken },
           body: JSON.stringify({ path: CFG.path, pinned: !isPinned })
         });
         const data = await res.json();
@@ -275,7 +288,7 @@
       try {
         const res = await fetch("/api/md/promote", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-AR-Token": bridgeToken },
+          headers: { "Content-Type": "application/json", [TOKEN_HEADER]: bridgeToken },
           body: JSON.stringify({ path: CFG.path })
         });
         const data = await res.json();
@@ -323,7 +336,7 @@
 
   const loadDocFromDisk = async () => {
     const res = await fetch(`${apiBase}/api/doc?path=${encodeURIComponent(CFG.path)}`, {
-      headers: { "X-AR-Token": bridgeToken }
+      headers: { [TOKEN_HEADER]: bridgeToken }
     });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -376,7 +389,7 @@
       };
       const res = await fetch(`${apiBase}/api/save`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-AR-Token": bridgeToken },
+        headers: { "Content-Type": "application/json", [TOKEN_HEADER]: bridgeToken },
         body: JSON.stringify(payload)
       });
       const data = await res.json();

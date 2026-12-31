@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html as html_lib
 import io
@@ -14,12 +15,20 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks
+from agents_reports.i18n import get_strings, normalize_locale
 from agents_reports.markdown_engine import compile_markdown, slugify
 
 try:
@@ -142,7 +151,100 @@ def atomic_write_json(target: Path, obj: Any) -> None:
 
 
 def safe_json_for_script(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+    """Serialize JSON safely for embedding inside HTML <script> tags (prevents </script> and line-separator breakouts)."""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _inject_exactly_once(template: str, marker: str, replacement: str) -> str:
+    """Replace marker in template, asserting it appears exactly once."""
+    cnt = template.count(marker)
+    if cnt != 1:
+        raise ValueError(f"Template injection marker {marker!r} expected once, found {cnt}")
+    return template.replace(marker, replacement, 1)
+
+
+_LOCK_STATE = threading.local()
+
+
+def _lock_depth(name: str) -> int:
+    return int(getattr(_LOCK_STATE, name, 0))
+
+
+@contextlib.contextmanager
+def bundle_lock(bundle_dir: Path) -> Iterator[None]:
+    """Acquire per-bundle cross-process POSIX flock (.bundle.lock). Never nest catalog_lock inside."""
+    if _lock_depth("catalog_depth") > 0:
+        raise RuntimeError("Lock hierarchy violation: cannot acquire bundle_lock while holding catalog_lock")
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = bundle_dir / ".bundle.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _LOCK_STATE.bundle_depth = _lock_depth("bundle_depth") + 1
+        yield
+    finally:
+        _LOCK_STATE.bundle_depth = max(0, _lock_depth("bundle_depth") - 1)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+@contextlib.contextmanager
+def catalog_lock(reports_root: Path) -> Iterator[None]:
+    """Acquire shelf-wide cross-process POSIX flock (.catalog.lock). Must never nest inside bundle_lock."""
+    if _lock_depth("bundle_depth") > 0:
+        raise RuntimeError("Lock hierarchy violation: release bundle_lock before acquiring catalog_lock")
+    reports_root.mkdir(parents=True, exist_ok=True)
+    lock_path = reports_root / ".catalog.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _LOCK_STATE.catalog_depth = _lock_depth("catalog_depth") + 1
+        yield
+    finally:
+        _LOCK_STATE.catalog_depth = max(0, _lock_depth("catalog_depth") - 1)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def ensure_vendor_mermaid(paths: Dict[str, Any]) -> Optional[Path]:
+    """Ensure shelf-root shared `_vendor/mermaid.min.js` exists by copying cached verified IIFE bundle."""
+    root: Path = paths["reports_root"]
+    vendor_dst = root / "_vendor" / "mermaid.min.js"
+    if vendor_dst.is_file() and vendor_dst.stat().st_size > 0:
+        return vendor_dst
+    src: Optional[Path] = paths.get("mermaid_js")
+    if src is not None and Path(src).is_file():
+        vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".mermaid.", suffix=".tmp", dir=str(vendor_dst.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(Path(src).read_bytes())
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, vendor_dst)
+            return vendor_dst
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return None
 
 
 def validate_bundle_id(bundle_id: str, reports_root: Path) -> Optional[Path]:
@@ -698,12 +800,26 @@ def compile_report_body(
     version_num: int,
     asset_pool: Dict[str, str],
     qlmd_bin: Optional[Path] = None,
-) -> Tuple[str, List[Dict[str, Any]]]:
-    """Compile clean Markdown -> sanitized HTML + AST headings + bound media figures."""
+) -> Tuple[str, List[Dict[str, Any]], bool]:
+    """Compile clean Markdown -> sanitized HTML + AST headings + Mermaid detection + bound media figures."""
+    all_slots = dict(slots)
+    mermaid_idx = 0
+    mermaid_nonce = secrets.token_hex(12)
+
+    def _stash_mermaid(m: re.Match) -> str:
+        nonlocal mermaid_idx
+        mermaid_idx += 1
+        tok = f"ARMRM_{mermaid_nonce}_{mermaid_idx:04d}_X"
+        all_slots[tok] = f'<div class="mermaid">\n{html_lib.escape(m.group(4), quote=True)}\n</div>'
+        return f"{m.group(1)}\n\n{tok}\n\n"
+
+    stashed_md = MERMAID_FENCE_RE.sub(_stash_mermaid, clean_md)
+    has_mermaid = mermaid_idx > 0
+
     body_html, headings = compile_markdown(
-        clean_md,
+        stashed_md,
         report_mode=True,
-        slots=slots,
+        slots=all_slots,
         qlmd_bin=qlmd_bin,
     )
 
@@ -748,7 +864,7 @@ def compile_report_body(
         return m.group(0)
 
     body_html = IMG_TAG_RE.sub(_rewrite_img, body_html)
-    return body_html, headings
+    return body_html, headings, has_mermaid
 
 
 # ==============================================================================
@@ -873,9 +989,12 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
 
 
 def ingest_downloads_patches(
-    paths: Dict[str, Any], target_bundle_id: Optional[str] = None
+    paths: Dict[str, Any],
+    target_bundle_id: Optional[str] = None,
+    *,
+    hooks: Optional[BridgeHooks] = None,
 ) -> Dict[str, Any]:
-    """Scan ~/Downloads/__ar_patch__*.json, validate, replay chronologically, unlink consumed."""
+    """Scan ~/Downloads/__ar_patch__*.json (plus hook globs), validate, replay chronologically, unlink consumed."""
     dl_dir: Path = paths["downloads_dir"]
     reports_root: Path = paths["reports_root"]
     bad_dir: Path = paths["bad_patches_dir"]
@@ -883,10 +1002,26 @@ def ingest_downloads_patches(
     if not dl_dir.is_dir():
         return summary
 
+    accepted_schemas = {SCHEMA_PATCH}
+    globs = ["__ar_patch__*.json"]
+    if hooks is not None:
+        accepted_schemas.update(getattr(hooks, "accepted_patch_schemas", ()) or ())
+        for g in getattr(hooks, "patch_globs", ()) or ():
+            if g and g not in globs:
+                globs.append(g)
+
     candidates: List[Tuple[int, float, Path, Dict[str, Any]]] = []
+    seen_files: set[Path] = set()
     now_ts = time.time()
 
-    for p in sorted(dl_dir.glob("__ar_patch__*.json")):
+    matched_paths: List[Path] = []
+    for pattern in globs:
+        for p in sorted(dl_dir.glob(pattern)):
+            if p not in seen_files:
+                seen_files.add(p)
+                matched_paths.append(p)
+
+    for p in matched_paths:
         if not p.is_file():
             continue
         if p.name.endswith((".crdownload", ".part")):
@@ -914,7 +1049,7 @@ def ingest_downloads_patches(
                 summary["skipped"] += 1
             continue
 
-        if not isinstance(payload, dict) or payload.get("schema") != SCHEMA_PATCH:
+        if not isinstance(payload, dict) or payload.get("schema") not in accepted_schemas:
             bad_dir.mkdir(parents=True, exist_ok=True)
             dest = bad_dir / f"{int(now_ts)}_{p.name}"
             shutil.move(str(p), str(dest))
@@ -945,25 +1080,26 @@ def ingest_downloads_patches(
     for _exp_ms, _mtime, p, payload in candidates:
         bid = str(payload["bundle_id"])
         bdir = (reports_root / bid).resolve()
-        base = load_comments(bdir, bid)
-        merged, _added = merge_comments_patch(base, payload)
-        atomic_write_json(bdir / "comments.json", merged)
+        with bundle_lock(bdir):
+            base = load_comments(bdir, bid)
+            merged, _added = merge_comments_patch(base, payload)
+            atomic_write_json(bdir / "comments.json", merged)
 
-        if payload.get("status") in ("reviewing", "sealed", "voided"):
-            meta_p = bdir / "meta.json"
-            try:
-                meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                changed = False
-                if meta.get("status") != payload["status"]:
-                    meta["status"] = payload["status"]
-                    changed = True
-                if payload.get("status") == "voided" and payload.get("void_reason"):
-                    meta["void_reason"] = str(payload["void_reason"]).strip()
-                    changed = True
-                if changed:
-                    atomic_write_json(meta_p, meta)
-            except Exception:
-                pass
+            if payload.get("status") in ("reviewing", "sealed", "voided"):
+                meta_p = bdir / "meta.json"
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    changed = False
+                    if meta.get("status") != payload["status"]:
+                        meta["status"] = payload["status"]
+                        changed = True
+                    if payload.get("status") == "voided" and payload.get("void_reason"):
+                        meta["void_reason"] = str(payload["void_reason"]).strip()
+                        changed = True
+                    if changed:
+                        atomic_write_json(meta_p, meta)
+                except Exception:
+                    pass
 
         try:
             p.unlink()
@@ -1052,8 +1188,14 @@ def render_bundle_view_html(
     *,
     qlmd_bin: Optional[Path] = None,
     demo_mode: bool = False,
+    paths: Optional[Dict[str, Any]] = None,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
     """Compile latest 3 versions into a self-contained Inset Rounded-Sheet view.html."""
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+    tr = get_strings(eff_locale)
     warnings: List[str] = []
     latest_v = int(meta.get("latest") or 1)
     all_v_nums = sorted(
@@ -1064,6 +1206,7 @@ def render_bundle_view_html(
     asset_pool: Dict[str, str] = {}
     compiled_versions: Dict[str, Dict[str, Any]] = {}
     older_versions: List[Dict[str, Any]] = []
+    any_mermaid = False
 
     for vnum in all_v_nums:
         vkey = f"v{vnum}"
@@ -1086,7 +1229,7 @@ def render_bundle_view_html(
             warnings.append(
                 f"[WARN] {meta['bundle_id']} v{vnum}: contains decisions but prose has only {pre['prose_chars']} chars (< 500)."
             )
-        body_html, headings = compile_report_body(
+        body_html, headings, has_mermaid = compile_report_body(
             clean_md=pre["clean_md"],
             slots=pre["slots"],
             version_dir=vdir,
@@ -1094,6 +1237,8 @@ def render_bundle_view_html(
             asset_pool=asset_pool,
             qlmd_bin=qlmd_bin,
         )
+        if has_mermaid:
+            any_mermaid = True
         compiled_versions[vkey] = {
             "v": vnum,
             "created_at": vmeta.get("created_at") or "",
@@ -1105,10 +1250,17 @@ def render_bundle_view_html(
             "decisions": pre["decisions"],
             "headings": headings,
             "body_html": body_html,
+            "has_mermaid": has_mermaid,
             "prose_chars": pre["prose_chars"],
             "abridgement_warning": pre["abridgement_warning"],
             "report_md": raw_md,
         }
+
+    mermaid_script_tag = ""
+    if any_mermaid:
+        if paths is not None:
+            ensure_vendor_mermaid(paths)
+        mermaid_script_tag = '  <script defer src="../../_vendor/mermaid.min.js" data-mermaid-vendor="1"></script>\n'
 
     agents = get_agents()
     reviewer = get_reviewer()
@@ -1116,10 +1268,21 @@ def render_bundle_view_html(
     if demo_mode:
         meta_for_bake["workspace_path"] = f"~/projects/{meta_for_bake.get('project', 'demo')}"
 
+    token_header = getattr(eff_hooks, "token_header", "X-AR-Token") or "X-AR-Token"
+    meta_prefix = getattr(eff_hooks, "meta_prefix", "ar") or "ar"
+    accepted_schemas = tuple(getattr(eff_hooks, "accepted_patch_schemas", ()) or ())
+    patch_schema = accepted_schemas[0] if accepted_schemas else SCHEMA_PATCH
+    inspect_base = eff_hooks.inspect_cmd(str(meta.get("bundle_id") or ""))
+
     baked_state = {
         "schema": SCHEMA_COMMENTS,
-        "patch_schema": SCHEMA_PATCH,
+        "patch_schema": patch_schema,
         "demo_mode": bool(demo_mode),
+        "locale": eff_locale,
+        "i18n": tr,
+        "bridge_token_header": token_header,
+        "bridge_meta_prefix": meta_prefix,
+        "inspect_cmd_base": inspect_base,
         "reviewer": reviewer,
         "agents": agents,
         "meta": meta_for_bake,
@@ -1154,7 +1317,7 @@ def render_bundle_view_html(
     view_js = _read_asset("view.js")
 
     html_doc = f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{html_lib.escape(tr["lang"])}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1170,49 +1333,49 @@ def render_bundle_view_html(
   </script>
   <title>{html_lib.escape(latest_title)} · Agents Reports</title>
   <style>{shared_css}</style>
-</head>
+{mermaid_script_tag}</head>
 <body>
   <div class="workbench-3" id="workbench-root">
     <aside class="pane-tree" id="pane-tree" aria-label="Outline and sessions">
       <div class="l-head">
-        <a class="l-back-link" href="../../index.html" title="Back to Agents Reports shelf">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
-        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="Collapse sidebar (T)" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+        <a class="l-back-link" href="../../index.html" title="{html_lib.escape(tr["back_to_shelf"])}">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
+        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="{html_lib.escape(tr["collapse_sidebar"])}" aria-label="{html_lib.escape(tr["collapse_sidebar"])}" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
       </div>
       <div class="l-tab-bar">
         <div class="segmented full-width" role="radiogroup" id="left-tab-control" aria-label="Sidebar view">
-          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">Outline</label>
-          <input type="radio" name="leftTab" id="lt-sessions" value="sessions"><label for="lt-sessions" id="lbl-sessions-tab">Sessions</label>
+          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">{html_lib.escape(tr["outline"])}</label>
+          <input type="radio" name="leftTab" id="lt-sessions" value="sessions"><label for="lt-sessions" id="lbl-sessions-tab">{html_lib.escape(tr["sessions"])}</label>
         </div>
       </div>
       <div class="toc-scroll" id="left-toc-panel" role="navigation" aria-label="Report outline"></div>
       <div class="toc-scroll" id="left-sessions-panel" style="display:none;gap:8px;">
-        <input type="search" class="search-input" id="shelf-search" placeholder="Filter sessions, #ID, or title...">
+        <input type="search" class="search-input" id="shelf-search" placeholder="{html_lib.escape(tr["filter_sessions_ph"])}">
         <div id="project-tree"></div>
       </div>
       <div class="l-foot" aria-label="Reading preferences">
-        <button type="button" class="l-tool-btn" id="btn-font-dec" title="Decrease font size (-)">A-</button>
-        <button type="button" class="l-tool-btn" id="btn-font-inc" title="Increase font size (+)">A+</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="Toggle wide reading mode (W)" aria-pressed="false">Wide</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-mark-mode" title="Toggle highlighter mode (M)" aria-pressed="false">Mark</button>
-        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="Toggle light or dark theme">{THEME_SVG_HTML}</button>
-        <button type="button" class="l-tool-btn" id="btn-open-inspector" title="Inspect patch payload and raw Markdown">MD</button>
+        <button type="button" class="l-tool-btn" id="btn-font-dec" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
+        <button type="button" class="l-tool-btn" id="btn-font-inc" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-mark-mode" title="{html_lib.escape(tr["mark_title"])}" aria-pressed="false">{html_lib.escape(tr["mark"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
+        <button type="button" class="l-tool-btn" id="btn-open-inspector" title="{html_lib.escape(tr["md_btn_title"])}">MD</button>
       </div>
     </aside>
 
     <div class="pane-center">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">Outline</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="Expand sidebar (T)" aria-label="Expand sidebar">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["outline"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <nav class="breadcrumb" aria-label="Current report" id="topbar-breadcrumb"></nav>
         </div>
         <div class="topbar-right">
           <div class="segmented" role="radiogroup" aria-label="Version view mode" id="view-mode-control">
-            <input type="radio" name="viewMode" id="vm-latest" value="latest" checked><label for="vm-latest">Latest</label>
-            <input type="radio" name="viewMode" id="vm-prev" value="prev"><label for="vm-prev">Prev</label>
-            <input type="radio" name="viewMode" id="vm-diff" value="diff"><label for="vm-diff" title="Toggle version diff (D)">Diff</label>
+            <input type="radio" name="viewMode" id="vm-latest" value="latest" checked><label for="vm-latest">{html_lib.escape(tr["latest"])}</label>
+            <input type="radio" name="viewMode" id="vm-prev" value="prev"><label for="vm-prev">{html_lib.escape(tr["prev"])}</label>
+            <input type="radio" name="viewMode" id="vm-diff" value="diff"><label for="vm-diff" title="{html_lib.escape(tr["diff_title"])}">{html_lib.escape(tr["diff"])}</label>
           </div>
-          <button type="button" class="btn-quiet" id="btn-toggle-rail" title="Toggle review and decisions rail (C)" aria-expanded="false" aria-controls="pane-rail">Review</button>
+          <button type="button" class="btn-quiet" id="btn-toggle-rail" title="{html_lib.escape(tr["toggle_rail_title"])}" aria-expanded="false" aria-controls="pane-rail">{html_lib.escape(tr["review"])}</button>
         </div>
       </header>
 
@@ -1224,14 +1387,14 @@ def render_bundle_view_html(
     <div class="rail-backdrop" id="rail-backdrop" aria-hidden="true"></div>
     <aside class="pane-rail" id="pane-rail" aria-label="Review and decisions" aria-hidden="true">
       <div class="rail-header">
-        <h2 id="rail-heading"><span>Review</span><span class="rail-count-pill" id="rail-count-pill"></span></h2>
+        <h2 id="rail-heading"><span>{html_lib.escape(tr["review_heading"])}</span><span class="rail-count-pill" id="rail-count-pill"></span></h2>
         <div class="rail-head-actions">
           <div class="segmented" role="radiogroup" aria-label="Comment filter">
-            <input type="radio" name="commentFilter" id="cf-open" value="open" checked><label for="cf-open">Open</label>
-            <input type="radio" name="commentFilter" id="cf-all" value="all"><label for="cf-all">All</label>
+            <input type="radio" name="commentFilter" id="cf-open" value="open" checked><label for="cf-open">{html_lib.escape(tr["open"])}</label>
+            <input type="radio" name="commentFilter" id="cf-all" value="all"><label for="cf-all">{html_lib.escape(tr["all"])}</label>
           </div>
-          <button type="button" class="icon-btn" id="btn-pin-rail" title="Pin review rail across reports" aria-label="Pin review rail" aria-pressed="false">{PIN_SVG_HTML}</button>
-          <button type="button" class="icon-btn" id="btn-close-rail" title="Close review rail (Esc)" aria-label="Close review rail">{CLOSE_SVG_HTML}</button>
+          <button type="button" class="icon-btn" id="btn-pin-rail" title="{html_lib.escape(tr["pin_rail_title"])}" aria-label="{html_lib.escape(tr["pin_rail_title"])}" aria-pressed="false">{PIN_SVG_HTML}</button>
+          <button type="button" class="icon-btn" id="btn-close-rail" title="{html_lib.escape(tr["close_rail_title"])}" aria-label="{html_lib.escape(tr["close_rail_title"])}">{CLOSE_SVG_HTML}</button>
         </div>
       </div>
 
@@ -1255,31 +1418,31 @@ def render_bundle_view_html(
         </div>
         <div class="composer-quote-box" id="composer-quote-box">
           <span class="composer-quote-txt" id="composer-quote-txt"></span>
-          <button type="button" class="btn-link" id="btn-clear-quote">Clear</button>
+          <button type="button" class="btn-link" id="btn-clear-quote">{html_lib.escape(tr["clear"])}</button>
         </div>
         <div class="composer-att-strip" id="composer-att-strip" aria-label="Pending screenshot attachments"></div>
         <input type="file" id="composer-att-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
-        <textarea id="composer-text" placeholder="Add a comment (Enter to add, Cmd+V to paste screenshot)..." aria-label="Comment text"></textarea>
+        <textarea id="composer-text" placeholder="{html_lib.escape(tr["composer_ph"])}" aria-label="Comment text"></textarea>
         <div class="composer-submit-row">
           <div class="composer-tools">
-            <button type="button" class="composer-tool-btn" id="btn-att-capture" style="display:none;" title="Capture screen region (macOS screencapture)">{CAMERA_SVG_HTML}<span>Capture</span></button>
-            <button type="button" class="composer-tool-btn" id="btn-att-pick" style="display:none;" title="Attach PNG, JPEG, or WebP screenshot">{IMAGE_SVG_HTML}<span>Image</span></button>
-            <span id="draft-status-label" class="comment-meta">Auto-saved locally</span>
+            <button type="button" class="composer-tool-btn" id="btn-att-capture" style="display:none;" title="{html_lib.escape(tr["capture_title"])}">{CAMERA_SVG_HTML}<span>{html_lib.escape(tr["capture"])}</span></button>
+            <button type="button" class="composer-tool-btn" id="btn-att-pick" style="display:none;" title="{html_lib.escape(tr["image_title"])}">{IMAGE_SVG_HTML}<span>{html_lib.escape(tr["image"])}</span></button>
+            <span id="draft-status-label" class="comment-meta">{html_lib.escape(tr["auto_saved_local"])}</span>
           </div>
-          <button type="submit" class="btn-quiet">Add Note</button>
+          <button type="submit" class="btn-quiet">{html_lib.escape(tr["add_note"])}</button>
         </div>
         <div class="rail-status-row">
-          <span class="rail-status-lbl">Report Status</span>
+          <span class="rail-status-lbl">{html_lib.escape(tr["report_status"])}</span>
           <div class="segmented" role="radiogroup" id="report-status-control" aria-label="Report status">
-            <input type="radio" name="reportStatus" id="rs-reviewing" value="reviewing"><label for="rs-reviewing">In Review</label>
-            <input type="radio" name="reportStatus" id="rs-sealed" value="sealed"><label for="rs-sealed">Sealed</label>
-            <input type="radio" name="reportStatus" id="rs-voided" value="voided"><label for="rs-voided">Voided</label>
+            <input type="radio" name="reportStatus" id="rs-reviewing" value="reviewing"><label for="rs-reviewing">{html_lib.escape(tr["status_reviewing"])}</label>
+            <input type="radio" name="reportStatus" id="rs-sealed" value="sealed"><label for="rs-sealed">{html_lib.escape(tr["status_sealed"])}</label>
+            <input type="radio" name="reportStatus" id="rs-voided" value="voided"><label for="rs-voided">{html_lib.escape(tr["status_voided"])}</label>
           </div>
         </div>
         <div class="rail-actions-bar">
-          <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;">Load New</button>
-          <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;">Save Only</button>
-          <button type="button" class="btn-primary" id="btn-capsule-save-copy">Export Patch &amp; Copy</button>
+          <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;">{html_lib.escape(tr["load_new"])}</button>
+          <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;">{html_lib.escape(tr["save_only"])}</button>
+          <button type="button" class="btn-primary" id="btn-capsule-save-copy">{html_lib.escape(tr["export_patch_copy"])}</button>
         </div>
       </form>
       <div class="kbd-hint-bar">
@@ -1292,14 +1455,14 @@ def render_bundle_view_html(
   <dialog id="inspector-dialog" closedby="any" aria-labelledby="inspector-title">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="inspector-title">Review Payload &amp; Markdown Source</h2>
-        <button type="button" class="btn-quiet" id="btn-close-inspector">Close</button>
+        <h2 id="inspector-title">{html_lib.escape(tr["inspector_title"])}</h2>
+        <button type="button" class="btn-quiet" id="btn-close-inspector">{html_lib.escape(tr["close"])}</button>
       </div>
       <div class="dialog-body">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div class="segmented" role="radiogroup" id="payload-tab-control">
-            <input type="radio" name="payloadTab" id="pt-short" value="short" checked><label for="pt-short">Inspect CLI</label>
-            <input type="radio" name="payloadTab" id="pt-patch" value="patch"><label for="pt-patch">Patch JSON</label>
+            <input type="radio" name="payloadTab" id="pt-short" value="short" checked><label for="pt-short">{html_lib.escape(tr["inspect_cli"])}</label>
+            <input type="radio" name="payloadTab" id="pt-patch" value="patch"><label for="pt-patch">{html_lib.escape(tr["patch_json"])}</label>
             <input type="radio" name="payloadTab" id="pt-md" value="md"><label for="pt-md">report.md</label>
           </div>
           <span class="comment-meta" id="dialog-byte-stat">0 B</span>
@@ -1310,8 +1473,8 @@ def render_bundle_view_html(
       <div class="dialog-foot">
         <span class="comment-meta" id="guard-status-line"></span>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn-quiet" id="btn-reset-draft">Reset Local Draft</button>
-          <button type="button" class="btn-primary" id="btn-copy-dialog">Copy</button>
+          <button type="button" class="btn-quiet" id="btn-reset-draft">{html_lib.escape(tr["reset_draft"])}</button>
+          <button type="button" class="btn-primary" id="btn-copy-dialog">{html_lib.escape(tr["copy"])}</button>
         </div>
       </div>
     </div>
@@ -1320,55 +1483,55 @@ def render_bundle_view_html(
   <dialog id="lightbox-dialog" closedby="any" aria-labelledby="lightbox-title">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="lightbox-title">Image Inspection &amp; Markup</h2>
+        <h2 id="lightbox-title">{html_lib.escape(tr["lightbox_title"])}</h2>
         <div style="display:flex;align-items:center;gap:8px;">
-          <button type="button" class="btn-quiet" id="btn-lightbox-zoom" title="Cycle fit, 100%, and 150% zoom">Zoom: Fit</button>
-          <button type="button" class="btn-quiet" id="btn-close-lightbox">Close (Esc)</button>
+          <button type="button" class="btn-quiet" id="btn-lightbox-zoom" title="Cycle fit, 100%, and 150% zoom">{html_lib.escape(tr["zoom_fit"])}</button>
+          <button type="button" class="btn-quiet" id="btn-close-lightbox">{html_lib.escape(tr["close_esc"])}</button>
         </div>
       </div>
       <div class="dialog-body">
         <div class="lb-tools-bar">
           <div class="lb-tool-group">
             <div class="segmented" role="radiogroup" id="lb-tool-control" aria-label="Image annotation tool">
-              <input type="radio" name="lbTool" id="lbt-pin" value="pin" checked><label for="lbt-pin">Pin</label>
-              <input type="radio" name="lbTool" id="lbt-box" value="box"><label for="lbt-box">Box</label>
-              <input type="radio" name="lbTool" id="lbt-pen" value="pen"><label for="lbt-pen">Pen</label>
+              <input type="radio" name="lbTool" id="lbt-pin" value="pin" checked><label for="lbt-pin">{html_lib.escape(tr["pin_tool"])}</label>
+              <input type="radio" name="lbTool" id="lbt-box" value="box"><label for="lbt-box">{html_lib.escape(tr["box_tool"])}</label>
+              <input type="radio" name="lbTool" id="lbt-pen" value="pen"><label for="lbt-pen">{html_lib.escape(tr["pen_tool"])}</label>
             </div>
-            <button type="button" class="btn-quiet" id="btn-lb-undo" title="Undo last markup">Undo</button>
-            <button type="button" class="btn-quiet" id="btn-lb-clear" title="Clear draft markup">Clear</button>
+            <button type="button" class="btn-quiet" id="btn-lb-undo" title="Undo last markup">{html_lib.escape(tr["undo"])}</button>
+            <button type="button" class="btn-quiet" id="btn-lb-clear" title="Clear draft markup">{html_lib.escape(tr["clear"])}</button>
           </div>
-          <span class="comment-meta" id="lightbox-pin-coord">Click image to place a pin, drag a box, or sketch</span>
+          <span class="comment-meta" id="lightbox-pin-coord">{html_lib.escape(tr["lightbox_hint"])}</span>
         </div>
         <div class="lightbox-stage" id="lightbox-stage"></div>
         <form class="lightbox-inline-form" id="lightbox-pin-form">
-          <input type="text" class="search-input" id="lightbox-pin-note" placeholder="Add an image annotation note and press Enter...">
+          <input type="text" class="search-input" id="lightbox-pin-note" placeholder="{html_lib.escape(tr["lightbox_note_ph"])}">
           <div class="ui-select-wrap">
             <select class="ui-select" id="lightbox-pin-assignee" name="lightbox-pin-assignee">
               {agent_options_html}
             </select>
             {CHEVRON_SVG_HTML}
           </div>
-          <button type="submit" class="btn-primary">Add Pin Note</button>
+          <button type="submit" class="btn-primary">{html_lib.escape(tr["add_pin_note"])}</button>
         </form>
       </div>
     </div>
   </dialog>
 
   <div class="sel-popover" id="sel-popover" role="toolbar" aria-label="Text selection actions">
-    <button type="button" class="btn-quiet" id="btn-sel-mark" style="padding:4px 10px;">Highlight</button>
-    <button type="button" class="btn-primary" id="btn-sel-comment" style="padding:4px 12px;font-size:var(--text-xs);">Comment Selection</button>
+    <button type="button" class="btn-quiet" id="btn-sel-mark" style="padding:4px 10px;">{html_lib.escape(tr["highlight"])}</button>
+    <button type="button" class="btn-primary" id="btn-sel-comment" style="padding:4px 12px;font-size:var(--text-xs);">{html_lib.escape(tr["comment_selection"])}</button>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="../../catalog.js"></script>
-  <script>
-    window.__ASSET_POOL__ = {safe_json_for_script(asset_pool)};
-    window.__BAKED_STATE__ = {safe_json_for_script(baked_state)};
-  </script>
+  <script type="application/json" id="ar-asset-pool">__AR_ASSET_POOL_DATA__</script>
+  <script type="application/json" id="ar-baked-state">__AR_BAKED_STATE_DATA__</script>
   <script>{view_js}</script>
 </body>
 </html>
 """
+    html_doc = _inject_exactly_once(html_doc, "__AR_ASSET_POOL_DATA__", safe_json_for_script(asset_pool))
+    html_doc = _inject_exactly_once(html_doc, "__AR_BAKED_STATE_DATA__", safe_json_for_script(baked_state))
     return html_doc, warnings
 
 
@@ -1465,28 +1628,33 @@ def render_standalone_md_html(
     mermaid_js_path: Optional[Path] = None,
     http_mode: bool = True,
     is_pinned: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
 ) -> str:
     """Render a standalone local Markdown file inside the unified Agents Reports workbench."""
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+    tr = get_strings(eff_locale)
     compiled = compile_standalone_md_body(source_md, qlmd_bin=qlmd_bin, http_mode=http_mode)
 
     mermaid_script_tag = ""
     if compiled["has_mermaid"] and mermaid_js_path is not None and mermaid_js_path.is_file():
         mrm_src = "/assets/mermaid.min.js" if http_mode else mermaid_js_path.resolve().as_uri()
-        mermaid_script_tag = f'  <script src="{html_lib.escape(mrm_src, quote=True)}"></script>\n'
+        mermaid_script_tag = f'  <script defer src="{html_lib.escape(mrm_src, quote=True)}"></script>\n'
 
     back_href = "/reports/" if http_mode else "./index.html"
     pin_btn_html = (
-        '<button type="button" class="btn-quiet" id="btn-toggle-pin" title="Pin to Markdown list" aria-pressed="false">Pin</button>'
+        f'<button type="button" class="btn-quiet" id="btn-toggle-pin" title="{html_lib.escape(tr["pin_file"])}" aria-pressed="false">{html_lib.escape(tr["pin_file"])}</button>'
         if http_mode
         else ""
     )
     promote_btn_html = (
-        '<button type="button" class="btn-quiet" id="btn-promote-report" title="Promote into a versioned report bundle">Promote to Report</button>'
+        f'<button type="button" class="btn-quiet" id="btn-promote-report" title="{html_lib.escape(tr["promote_report"])}">{html_lib.escape(tr["promote_report"])}</button>'
         if http_mode
         else ""
     )
     recent_tab_html = (
-        '<input type="radio" name="leftTab" id="lt-recent" value="recent"><label for="lt-recent" id="lbl-recent-tab">Recent</label>'
+        f'<input type="radio" name="leftTab" id="lt-recent" value="recent"><label for="lt-recent" id="lbl-recent-tab">{html_lib.escape(tr["recent"])}</label>'
         if http_mode
         else ""
     )
@@ -1499,13 +1667,17 @@ def render_standalone_md_html(
         "mtimeStr": compiled["mtime_str"],
         "headings": compiled["headings"],
         "isPinned": bool(is_pinned),
+        "locale": eff_locale,
+        "i18n": tr,
+        "bridgeTokenHeader": getattr(eff_hooks, "token_header", "X-AR-Token") or "X-AR-Token",
+        "bridgeMetaPrefix": getattr(eff_hooks, "meta_prefix", "ar") or "ar",
     }
 
     shared_css = _read_asset("shared.css")
     md_editor_js = _read_asset("md_editor.js")
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
+    md_html = f"""<!DOCTYPE html>
+<html lang="{html_lib.escape(tr["lang"])}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1526,34 +1698,34 @@ def render_standalone_md_html(
   <div class="workbench-3" id="workbench-root">
     <aside class="pane-tree" id="pane-tree" aria-label="Outline and recent files">
       <div class="l-head">
-        <a class="l-back-link" href="{html_lib.escape(back_href, quote=True)}" title="Back to Agents Reports shelf">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
-        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="Collapse sidebar (T)" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+        <a class="l-back-link" href="{html_lib.escape(back_href, quote=True)}" title="{html_lib.escape(tr["back_to_shelf"])}">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
+        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="{html_lib.escape(tr["collapse_sidebar"])}" aria-label="{html_lib.escape(tr["collapse_sidebar"])}" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
       </div>
       <div class="l-tab-bar">
         <div class="segmented full-width" role="radiogroup" id="left-tab-control" aria-label="Sidebar view">
-          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">Outline</label>
+          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">{html_lib.escape(tr["outline"])}</label>
           {recent_tab_html}
         </div>
       </div>
       <div class="toc-scroll" id="left-toc-panel" role="navigation" aria-label="Document outline"></div>
       <div class="toc-scroll" id="left-recent-panel" style="display:none;gap:8px;">
-        <input type="search" class="search-input" id="md-recent-search" placeholder="Filter recent Markdown..." aria-label="Filter recent files">
+        <input type="search" class="search-input" id="md-recent-search" placeholder="{html_lib.escape(tr["filter_recent_ph"])}" aria-label="Filter recent files">
         <div id="md-recent-list" style="display:flex;flex-direction:column;gap:2px;"></div>
       </div>
       <div class="l-foot" aria-label="Reading preferences">
-        <button type="button" class="l-tool-btn" id="btn-font-dec" title="Decrease font size (-)">A-</button>
-        <button type="button" class="l-tool-btn" id="btn-font-inc" title="Increase font size (+)">A+</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="Toggle wide reading mode (W)" aria-pressed="false">Wide</button>
-        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="Toggle light or dark theme">{THEME_SVG_HTML}</button>
-        <button type="button" class="l-tool-btn" id="btn-copy-path" title="Copy absolute file path">Path</button>
+        <button type="button" class="l-tool-btn" id="btn-font-dec" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
+        <button type="button" class="l-tool-btn" id="btn-font-inc" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
+        <button type="button" class="l-tool-btn" id="btn-copy-path" title="{html_lib.escape(tr["path_btn_title"])}">{html_lib.escape(tr["path_btn"])}</button>
       </div>
     </aside>
 
     <div class="pane-center">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">Outline</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="Expand sidebar (T)" aria-label="Expand sidebar">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["outline"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <nav class="breadcrumb" aria-label="Current file">
             <span>{html_lib.escape(compiled["parent_name"])}</span>
             <span aria-hidden="true">›</span>
@@ -1562,8 +1734,8 @@ def render_standalone_md_html(
         </div>
         <div class="topbar-right">
           <div class="segmented" role="radiogroup" aria-label="Preview or edit mode" id="md-mode-control">
-            <input type="radio" name="mdMode" id="mm-preview" value="preview" checked><label for="mm-preview">Preview</label>
-            <input type="radio" name="mdMode" id="mm-edit" value="edit"><label for="mm-edit">Edit (E)</label>
+            <input type="radio" name="mdMode" id="mm-preview" value="preview" checked><label for="mm-preview">{html_lib.escape(tr["preview"])}</label>
+            <input type="radio" name="mdMode" id="mm-edit" value="edit"><label for="mm-edit">{html_lib.escape(tr["edit_e"])}</label>
           </div>
           {pin_btn_html}
           {promote_btn_html}
@@ -1583,18 +1755,18 @@ def render_standalone_md_html(
           <div class="md-editor-header">
             <div class="md-editor-header-left">
               <span class="md-editor-metrics" id="md-editor-metrics">{compiled["line_count"]} lines · {compiled["char_count"]} chars</span>
-              <span class="md-dirty-badge" id="md-dirty-badge">Unsaved changes</span>
+              <span class="md-dirty-badge" id="md-dirty-badge">{html_lib.escape(tr["unsaved_changes"])}</span>
             </div>
             <div class="md-editor-header-right">
-              <button type="button" class="btn-quiet" id="md-editor-cancel">Preview (Esc)</button>
-              <button type="button" class="btn-primary" id="md-editor-save">Save &amp; Preview (Cmd+S)</button>
+              <button type="button" class="btn-quiet" id="md-editor-cancel">{html_lib.escape(tr["preview_esc"])}</button>
+              <button type="button" class="btn-primary" id="md-editor-save">{html_lib.escape(tr["save_preview"])}</button>
             </div>
           </div>
           <div class="md-conflict-banner" id="md-conflict-banner" role="alert">
-            <span id="md-conflict-msg">File was modified externally.</span>
+            <span id="md-conflict-msg">{html_lib.escape(tr["conflict_msg"])}</span>
             <div class="md-conflict-btns">
-              <button type="button" class="btn-quiet" id="md-conflict-reload">Reload from Disk</button>
-              <button type="button" class="btn-quiet" id="md-conflict-force">Force Overwrite</button>
+              <button type="button" class="btn-quiet" id="md-conflict-reload">{html_lib.escape(tr["reload_disk"])}</button>
+              <button type="button" class="btn-quiet" id="md-conflict-force">{html_lib.escape(tr["force_overwrite"])}</button>
             </div>
           </div>
           <textarea class="md-editor-textarea" id="md-editor-textarea" spellcheck="false" aria-label="Markdown source editor" placeholder="Loading Markdown source..."></textarea>
@@ -1606,73 +1778,67 @@ def render_standalone_md_html(
   <dialog id="md-lightbox" closedby="any" aria-labelledby="md-lightbox-title">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="md-lightbox-title">Preview</h2>
-        <button type="button" class="btn-quiet" id="btn-close-md-lightbox">Close (Esc)</button>
+        <h2 id="md-lightbox-title">{html_lib.escape(tr["preview"])}</h2>
+        <button type="button" class="btn-quiet" id="btn-close-md-lightbox">{html_lib.escape(tr["close_esc"])}</button>
       </div>
       <div class="md-lightbox-body" id="md-lightbox-body"></div>
     </div>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script>window.__AR_MD_CONFIG__ = {safe_json_for_script(client_cfg)};</script>
+  <script type="application/json" id="ar-md-config">__AR_MD_CONFIG_DATA__</script>
   <script>{md_editor_js}</script>
 </body>
 </html>
 """
+    return _inject_exactly_once(md_html, "__AR_MD_CONFIG_DATA__", safe_json_for_script(client_cfg))
 
 
-def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> Dict[str, Any]:
-    """Scan all <reports_root>/*/*/meta.json -> atomically emit catalog.js & index.html (zero fetch)."""
-    root: Path = paths["reports_root"]
-    root.mkdir(parents=True, exist_ok=True)
-    items: List[Dict[str, Any]] = []
+def _build_bundle_catalog_entry(
+    bdir: Path, meta: Dict[str, Any], *, demo_mode: bool = False
+) -> Dict[str, Any]:
+    bid = str(meta.get("bundle_id") or f"{bdir.parent.name}/{bdir.name}")
+    latest = int(meta.get("latest") or 1)
+    v_md = bdir / f"v{latest}" / "report.md"
+    fm, _ = (
+        parse_frontmatter(v_md.read_text(encoding="utf-8"))
+        if v_md.is_file()
+        else ({"title": meta.get("slug", bid), "tldr": []}, "")
+    )
+    c_obj = load_comments(bdir, bid)
+    open_n = sum(
+        1
+        for c in (c_obj.get("comments") or [])
+        if ((c.get("events") or [{}])[-1].get("state") != "resolved")
+    )
+    active_sess = dict(meta.get("active_session") or {})
+    if "harness" in active_sess and "agent" not in active_sess:
+        active_sess["agent"] = active_sess["harness"]
+    latest_vmeta = (meta.get("versions") or {}).get(f"v{latest}") or {}
+    project = str(meta.get("project") or bdir.parent.name)
+    ws_path = f"~/projects/{project}" if demo_mode else str(meta.get("workspace_path") or f"~/projects/{project}")
+    if demo_mode and active_sess.get("resume_cmd"):
+        active_sess["resume_cmd"] = f"agents-reports inspect {bid}"
 
-    for meta_path in sorted(root.glob("*/*/meta.json")):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        bdir = meta_path.parent
-        bid = str(meta.get("bundle_id") or f"{bdir.parent.name}/{bdir.name}")
-        latest = int(meta.get("latest") or 1)
-        v_md = bdir / f"v{latest}" / "report.md"
-        fm, _ = (
-            parse_frontmatter(v_md.read_text(encoding="utf-8"))
-            if v_md.is_file()
-            else ({"title": meta.get("slug", bid), "tldr": []}, "")
-        )
-        c_obj = load_comments(bdir, bid)
-        open_n = sum(
-            1
-            for c in (c_obj.get("comments") or [])
-            if ((c.get("events") or [{}])[-1].get("state") != "resolved")
-        )
-        active_sess = dict(meta.get("active_session") or {})
-        latest_vmeta = (meta.get("versions") or {}).get(f"v{latest}") or {}
-        project = str(meta.get("project") or bdir.parent.name)
-        ws_path = f"~/projects/{project}" if demo_mode else str(meta.get("workspace_path") or f"~/projects/{project}")
-        if demo_mode and active_sess.get("resume_cmd"):
-            active_sess["resume_cmd"] = f"agents-reports inspect {bid}"
+    return {
+        "bundle_id": bid,
+        "project": project,
+        "workspace_path": ws_path,
+        "date": meta.get("date") or bdir.name[:10],
+        "updated_at": latest_vmeta.get("created_at") or meta.get("date") or "",
+        "slug": meta.get("slug") or bdir.name[11:],
+        "title": fm.get("title") or meta.get("slug") or bid,
+        "tldr": (fm.get("tldr") or [])[:2],
+        "status": meta.get("status") or "reviewing",
+        "latest": latest,
+        "open_comments": open_n,
+        "total_comments": len(c_obj.get("comments") or []),
+        "active_session": active_sess,
+        "view_href": f"./{bid}/view.html",
+    }
 
-        items.append({
-            "bundle_id": bid,
-            "project": project,
-            "workspace_path": ws_path,
-            "date": meta.get("date") or bdir.name[:10],
-            "updated_at": latest_vmeta.get("created_at") or meta.get("date") or "",
-            "slug": meta.get("slug") or bdir.name[11:],
-            "title": fm.get("title") or meta.get("slug") or bid,
-            "tldr": (fm.get("tldr") or [])[:2],
-            "status": meta.get("status") or "reviewing",
-            "latest": latest,
-            "open_comments": open_n,
-            "total_comments": len(c_obj.get("comments") or []),
-            "active_session": active_sess,
-            "view_href": f"./{bid}/view.html",
-        })
 
-    items.sort(key=lambda x: (x["updated_at"], x["bundle_id"]), reverse=True)
-
+def _build_sessions_from_bundles(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     sessions_map: Dict[str, Dict[str, Any]] = {}
     for it in items:
         s = it["active_session"] or {
@@ -1682,11 +1848,13 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
             "session_title": "Unbound session",
             "resume_cmd": "",
         }
-        skey = f"{s.get('agent', 'agent')}:{s.get('session_id', 'unbound')}"
+        agent_name = s.get("agent") or s.get("harness") or "agent"
+        skey = f"{agent_name}:{s.get('session_id', 'unbound')}"
         if skey not in sessions_map:
             sessions_map[skey] = {
                 "session_key": skey,
-                "agent": s.get("agent", "agent"),
+                "agent": agent_name,
+                "harness": agent_name,
                 "session_id": s.get("session_id", "unbound"),
                 "session_short": s.get("session_short", "main"),
                 "session_title": s.get("session_title", "Unbound session"),
@@ -1703,27 +1871,26 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
         entry["bundle_ids"].append(it["bundle_id"])
         if it["updated_at"] > entry["latest_updated_at"]:
             entry["latest_updated_at"] = it["updated_at"]
+    return sorted(sessions_map.values(), key=lambda x: x["latest_updated_at"], reverse=True)
 
-    sessions_list = sorted(sessions_map.values(), key=lambda x: x["latest_updated_at"], reverse=True)
 
-    catalog_obj = {
-        "schema": SCHEMA_CATALOG,
-        "demo_mode": bool(demo_mode),
-        "generated_at": now_iso(),
-        "root_local": "examples/" if demo_mode else _compact_home(str(root)),
-        "sessions": sessions_list,
-        "bundles": items,
-    }
-    atomic_write_text(
-        root / "catalog.js",
-        f"window.__AGENTS_REPORTS_CATALOG__ = {safe_json_for_script(catalog_obj)};\n",
-    )
-
+def _render_shelf_index_html(
+    *,
+    locale: str = "en",
+    meta_prefix: str = "ar",
+    window_prefix: str = "AR",
+) -> str:
+    tr = get_strings(locale)
     shared_css = _read_asset("shared.css")
     shelf_js = _read_asset("shelf.js")
-
-    index_html = f"""<!DOCTYPE html>
-<html lang="en">
+    shelf_cfg = {
+        "locale": tr["lang"],
+        "i18n": tr,
+        "bridgeMetaPrefix": meta_prefix,
+        "bridgeWindowPrefix": window_prefix,
+    }
+    html_out = f"""<!DOCTYPE html>
+<html lang="{html_lib.escape(tr["lang"])}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1743,23 +1910,23 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
     <aside class="shelf-rail" id="pane-tree" aria-label="Navigation and workspaces">
       <div class="l-head">
         <a class="brand-lockup" href="./index.html">{BRAND_LOGO_SVG_HTML}<span>Agents Reports</span></a>
-        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="Collapse sidebar (T)" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="{html_lib.escape(tr["collapse_sidebar"])}" aria-label="{html_lib.escape(tr["collapse_sidebar"])}" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
       </div>
       <div class="shelf-rail-scroll">
         <div>
-          <div class="rail-sec-lbl">Views</div>
+          <div class="rail-sec-lbl">{html_lib.escape(tr["views_sec"])}</div>
           <div class="nav-list" id="nav-view-list"></div>
         </div>
         <div id="nav-docs-sec" style="display:none;">
-          <div class="rail-sec-lbl">Documents</div>
+          <div class="rail-sec-lbl">{html_lib.escape(tr["docs_sec"])}</div>
           <div class="nav-list" id="nav-docs-list"></div>
         </div>
         <div id="nav-agent-sec">
-          <div class="rail-sec-lbl">Agents</div>
+          <div class="rail-sec-lbl">{html_lib.escape(tr["agents_sec"])}</div>
           <div class="nav-list" id="nav-agent-list"></div>
         </div>
         <div>
-          <div class="rail-sec-lbl">Projects</div>
+          <div class="rail-sec-lbl">{html_lib.escape(tr["projects_sec"])}</div>
           <div class="nav-list" id="nav-project-list"></div>
         </div>
       </div>
@@ -1768,16 +1935,16 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
     <div class="shelf-sheet">
       <header class="shelf-topbar">
         <div class="shelf-top-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">Menu</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="Expand sidebar (T)" aria-label="Expand sidebar">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["menu"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <div class="search-pill-wrap">
-            <input type="search" class="search-pill-input" id="shelf-search" placeholder="Search sessions, #ID, titles, or projects..." aria-label="Search reports">
+            <input type="search" class="search-pill-input" id="shelf-search" placeholder="{html_lib.escape(tr["search_reports_ph"])}" aria-label="Search reports">
             <span class="search-pill-kbd" aria-hidden="true">Cmd+K</span>
           </div>
         </div>
         <div class="shelf-top-right">
           <span class="state-label reviewing" id="top-review-pill" style="display:none;"></span>
-          <button type="button" class="theme-toggle" id="btn-theme-toggle" title="Toggle light or dark theme">{THEME_SVG_HTML}</button>
+          <button type="button" class="theme-toggle" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
         </div>
       </header>
 
@@ -1788,9 +1955,9 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
             <div id="shelf-scope-slot"></div>
             <div class="shelf-tabs-bar">
               <div class="shelf-tabs" role="tablist" id="shelf-view-tabs">
-                <button type="button" class="shelf-tab is-active" data-tab="latest" role="tab" aria-selected="true">Latest</button>
-                <button type="button" class="shelf-tab" data-tab="session" role="tab" aria-selected="false">By Session</button>
-                <button type="button" class="shelf-tab" data-tab="project" role="tab" aria-selected="false">By Project</button>
+                <button type="button" class="shelf-tab is-active" data-tab="latest" role="tab" aria-selected="true">{html_lib.escape(tr["tab_latest"])}</button>
+                <button type="button" class="shelf-tab" data-tab="session" role="tab" aria-selected="false">{html_lib.escape(tr["tab_session"])}</button>
+                <button type="button" class="shelf-tab" data-tab="project" role="tab" aria-selected="false">{html_lib.escape(tr["tab_project"])}</button>
               </div>
               <div class="layout-toggle" role="group" aria-label="Layout mode" id="shelf-layout-toggle">
                 <button type="button" class="layout-btn is-active" data-layout="grid" title="Card grid view" aria-label="Card grid view" aria-pressed="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="4.8" height="4.8" rx="1"/><rect x="9.2" y="2" width="4.8" height="4.8" rx="1"/><rect x="2" y="9.2" width="4.8" height="4.8" rx="1"/><rect x="9.2" y="9.2" width="4.8" height="4.8" rx="1"/></svg></button>
@@ -1805,13 +1972,130 @@ def rebuild_global_shelf(paths: Dict[str, Any], *, demo_mode: bool = False) -> D
     </div>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="application/json" id="ar-shelf-config">__AR_SHELF_CONFIG_DATA__</script>
   <script src="./catalog.js"></script>
   <script>{shelf_js}</script>
 </body>
 </html>
 """
-    atomic_write_text(root / "index.html", index_html)
-    return catalog_obj
+    return _inject_exactly_once(html_out, "__AR_SHELF_CONFIG_DATA__", safe_json_for_script(shelf_cfg))
+
+
+def _load_existing_catalog_unlocked(root: Path) -> Optional[Dict[str, Any]]:
+    cat_p = root / "catalog.js"
+    if not cat_p.is_file():
+        return None
+    try:
+        raw = cat_p.read_text(encoding="utf-8")
+        m = re.match(r"^\s*window\.__(?:AGENTS_REPORTS|OPEN_REPORT)_CATALOG__\s*=\s*(\{[\s\S]*\})\s*;?\s*$", raw)
+        if not m:
+            return None
+        parsed = json.loads(m.group(1))
+        if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
+def update_catalog_entry(
+    paths: Dict[str, Any],
+    bundle_id: str,
+    *,
+    demo_mode: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Incrementally update a single bundle entry in catalog.js under .catalog.lock (<5ms; never rewrites existing index.html)."""
+    root: Path = paths["reports_root"]
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+    bdir = validate_bundle_id(bundle_id, root)
+    if bdir is None or not (bdir / "meta.json").is_file():
+        return rebuild_global_shelf(paths, demo_mode=demo_mode, hooks=eff_hooks, locale=eff_locale)
+
+    with catalog_lock(root):
+        existing = _load_existing_catalog_unlocked(root)
+        if existing is None:
+            # Cold start or corrupted catalog.js: scan all bundles inside the same catalog_lock
+            items: List[Dict[str, Any]] = []
+            for meta_path in sorted(root.glob("*/*/meta.json")):
+                try:
+                    m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                    items.append(_build_bundle_catalog_entry(meta_path.parent, m_obj, demo_mode=demo_mode))
+                except Exception:
+                    continue
+        else:
+            meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+            new_entry = _build_bundle_catalog_entry(bdir, meta, demo_mode=demo_mode)
+            items = [b for b in existing["bundles"] if isinstance(b, dict) and b.get("bundle_id") != bundle_id]
+            items.append(new_entry)
+
+        items.sort(key=lambda x: (x.get("updated_at") or "", x.get("bundle_id") or ""), reverse=True)
+        catalog_obj = {
+            "schema": SCHEMA_CATALOG,
+            "demo_mode": bool(demo_mode),
+            "generated_at": now_iso(),
+            "root_local": "examples/" if demo_mode else _compact_home(str(root)),
+            "sessions": _build_sessions_from_bundles(items),
+            "bundles": items,
+        }
+        atomic_write_text(
+            root / "catalog.js",
+            f"window.__AGENTS_REPORTS_CATALOG__ = {safe_json_for_script(catalog_obj)};\n",
+        )
+        if not (root / "index.html").is_file():
+            index_html = _render_shelf_index_html(
+                locale=eff_locale,
+                meta_prefix=getattr(eff_hooks, "meta_prefix", "ar") or "ar",
+                window_prefix=getattr(eff_hooks, "window_prefix", "AR") or "AR",
+            )
+            atomic_write_text(root / "index.html", index_html)
+        return catalog_obj
+
+
+def rebuild_global_shelf(
+    paths: Dict[str, Any],
+    *,
+    demo_mode: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scan all <reports_root>/*/*/meta.json under .catalog.lock -> atomically emit catalog.js & index.html (zero fetch)."""
+    root: Path = paths["reports_root"]
+    root.mkdir(parents=True, exist_ok=True)
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+
+    with catalog_lock(root):
+        items: List[Dict[str, Any]] = []
+        for meta_path in sorted(root.glob("*/*/meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            items.append(_build_bundle_catalog_entry(meta_path.parent, meta, demo_mode=demo_mode))
+
+        items.sort(key=lambda x: (x["updated_at"], x["bundle_id"]), reverse=True)
+        catalog_obj = {
+            "schema": SCHEMA_CATALOG,
+            "demo_mode": bool(demo_mode),
+            "generated_at": now_iso(),
+            "root_local": "examples/" if demo_mode else _compact_home(str(root)),
+            "sessions": _build_sessions_from_bundles(items),
+            "bundles": items,
+        }
+        atomic_write_text(
+            root / "catalog.js",
+            f"window.__AGENTS_REPORTS_CATALOG__ = {safe_json_for_script(catalog_obj)};\n",
+        )
+        index_html = _render_shelf_index_html(
+            locale=eff_locale,
+            meta_prefix=getattr(eff_hooks, "meta_prefix", "ar") or "ar",
+            window_prefix=getattr(eff_hooks, "window_prefix", "AR") or "AR",
+        )
+        atomic_write_text(root / "index.html", index_html)
+        return catalog_obj
 
 
 # ==============================================================================
@@ -1890,7 +2174,13 @@ def cmd_publish(
     no_ingest: bool = False,
     demo_mode: bool = False,
     use_qlmd: bool = False,
+    force_recompile_sealed: bool = False,
+    open_browser: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
     src = Path(md_file).expanduser().resolve()
     if not src.is_file():
         return 1, {"ok": False, "error": f"report.md not found: {src}"}
@@ -1920,98 +2210,131 @@ def cmd_publish(
 
     bid = f"{bdir.parent.name}/{bdir.name}"
     meta_path = bdir / "meta.json"
-    if meta_path.is_file():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not no_ingest:
-            ingest_downloads_patches(paths, target_bundle_id=bid)
-    else:
-        meta = {
-            "schema": SCHEMA_META,
-            "bundle_id": bid,
-            "project": bdir.parent.name,
-            "workspace_path": "",
-            "date": bdir.name[:10],
-            "slug": bdir.name[11:] if len(bdir.name) > 11 else bdir.name,
-            "status": fm.get("status") or "reviewing",
-            "latest": 0,
-            "promoted_to": None,
-            "active_session": {},
-            "versions": {},
+    if meta_path.is_file() and not no_ingest:
+        ingest_downloads_patches(paths, target_bundle_id=bid, hooks=eff_hooks)
+
+    with bundle_lock(bdir):
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                meta.get("status") in ("sealed", "voided")
+                and (bdir / "view.html").is_file()
+                and not force_recompile_sealed
+            ):
+                return 3, {
+                    "ok": False,
+                    "bundle_id": bid,
+                    "error": (
+                        f"Bundle {bid} is {meta.get('status')} and frozen; "
+                        "reopen first or pass --force-recompile-sealed."
+                    ),
+                }
+        else:
+            meta = {
+                "schema": SCHEMA_META,
+                "bundle_id": bid,
+                "project": bdir.parent.name,
+                "workspace_path": "",
+                "date": bdir.name[:10],
+                "slug": bdir.name[11:] if len(bdir.name) > 11 else bdir.name,
+                "status": fm.get("status") or "reviewing",
+                "latest": 0,
+                "promoted_to": None,
+                "active_session": {},
+                "versions": {},
+            }
+
+        current_latest = int(meta.get("latest") or 0)
+        if explicit_v is not None:
+            vnum = explicit_v
+        else:
+            vnum = current_latest + 1 if current_latest > 0 else 1
+
+        vkey = f"v{vnum}"
+        vdir = bdir / vkey
+        (vdir / "assets").mkdir(parents=True, exist_ok=True)
+        target_md = vdir / "report.md"
+        if src != target_md:
+            atomic_write_text(target_md, raw_md)
+            for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", raw_md):
+                ref = m.group(1).strip()
+                if ref.startswith(("http://", "https://", "data:")):
+                    continue
+                src_img = (src.parent / urllib.parse.unquote(ref)).resolve()
+                if src_img.is_file():
+                    dst_img = vdir / "assets" / src_img.name
+                    if src_img != dst_img:
+                        shutil.copy2(str(src_img), str(dst_img))
+
+        ws_compact = (
+            f"~/projects/{meta['project']}"
+            if demo_mode
+            else _compact_home(workspace or _git_root(Path.cwd()))
+        )
+        clean_agent = re.sub(r"[^A-Za-z0-9._-]+", "", (agent or "agent").strip().lower()) or "agent"
+        default_title = (fm.get("title") or meta["slug"]).strip()
+        resolved_sess = eff_hooks.resolve_session(
+            agent=clean_agent,
+            session_id=session_id,
+            session_title=session_title,
+            workspace=workspace or _git_root(Path.cwd()),
+            bundle_id=bid,
+            default_title=default_title,
+        )
+        if isinstance(resolved_sess, dict) and resolved_sess:
+            sess_obj = dict(resolved_sess)
+            sess_obj.setdefault("agent", sess_obj.get("harness") or clean_agent)
+        else:
+            sid = (session_id or "unbound").strip()
+            sid_short = sid[:6] if sid != "unbound" else "main"
+            stitle = (session_title or default_title).strip()
+            sess_obj = {
+                "agent": clean_agent,
+                "session_id": sid,
+                "session_short": sid_short,
+                "session_title": stitle,
+                "resume_cmd": eff_hooks.inspect_cmd(bid),
+            }
+
+        meta["workspace_path"] = ws_compact
+        meta["active_session"] = sess_obj
+        meta["latest"] = max(current_latest, vnum)
+        meta.setdefault("versions", {})[vkey] = {
+            "created_at": now_iso(),
+            "sha256": sha256_bytes(target_md.read_bytes())[:16],
+            "author": sess_obj.get("agent") or clean_agent,
+            "delta": list(delta or []),
+            "session": sess_obj,
         }
+        atomic_write_json(meta_path, meta)
 
-    current_latest = int(meta.get("latest") or 0)
-    if explicit_v is not None:
-        vnum = explicit_v
-    else:
-        vnum = current_latest + 1 if current_latest > 0 else 1
+        comments_obj = load_comments(bdir, bid)
+        if not (bdir / "comments.json").is_file():
+            atomic_write_json(bdir / "comments.json", comments_obj)
 
-    vkey = f"v{vnum}"
-    vdir = bdir / vkey
-    (vdir / "assets").mkdir(parents=True, exist_ok=True)
-    target_md = vdir / "report.md"
-    if src != target_md:
-        atomic_write_text(target_md, raw_md)
-        for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", raw_md):
-            ref = m.group(1).strip()
-            if ref.startswith(("http://", "https://", "data:")):
-                continue
-            src_img = (src.parent / urllib.parse.unquote(ref)).resolve()
-            if src_img.is_file():
-                dst_img = vdir / "assets" / src_img.name
-                if src_img != dst_img:
-                    shutil.copy2(str(src_img), str(dst_img))
+        qlmd_path = paths.get("qlmd_bin") if use_qlmd or paths.get("qlmd_bin") else None
+        view_html, warnings = render_bundle_view_html(
+            bdir,
+            meta,
+            comments_obj,
+            qlmd_bin=qlmd_path,
+            demo_mode=demo_mode,
+            paths=paths,
+            hooks=eff_hooks,
+            locale=eff_locale,
+        )
+        for w in warnings:
+            sys.stderr.write(w + "\n")
+        if strict and warnings:
+            return 2, {"ok": False, "bundle_id": bid, "warnings": warnings}
 
-    ws_compact = (
-        f"~/projects/{meta['project']}"
-        if demo_mode
-        else _compact_home(workspace or _git_root(Path.cwd()))
-    )
-    clean_agent = re.sub(r"[^A-Za-z0-9._-]+", "", (agent or "agent").strip().lower()) or "agent"
-    sid = (session_id or "unbound").strip()
-    sid_short = sid[:6] if sid != "unbound" else "main"
-    stitle = (session_title or fm.get("title") or meta["slug"]).strip()
-    sess_obj = {
-        "agent": clean_agent,
-        "session_id": sid,
-        "session_short": sid_short,
-        "session_title": stitle,
-        "resume_cmd": f"agents-reports inspect {bid}",
-    }
+        view_path = bdir / "view.html"
+        atomic_write_text(view_path, view_html)
 
-    meta["workspace_path"] = ws_compact
-    meta["active_session"] = sess_obj
-    meta["latest"] = max(current_latest, vnum)
-    meta.setdefault("versions", {})[vkey] = {
-        "created_at": now_iso(),
-        "sha256": sha256_bytes(target_md.read_bytes())[:16],
-        "author": clean_agent,
-        "delta": list(delta or []),
-        "session": sess_obj,
-    }
-    atomic_write_json(meta_path, meta)
+    # Strict non-nested lock hierarchy: release .bundle.lock BEFORE acquiring .catalog.lock
+    update_catalog_entry(paths, bid, demo_mode=demo_mode, hooks=eff_hooks, locale=eff_locale)
 
-    comments_obj = load_comments(bdir, bid)
-    if not (bdir / "comments.json").is_file():
-        atomic_write_json(bdir / "comments.json", comments_obj)
-
-    qlmd_path = paths.get("qlmd_bin") if use_qlmd or paths.get("qlmd_bin") else None
-    view_html, warnings = render_bundle_view_html(
-        bdir,
-        meta,
-        comments_obj,
-        qlmd_bin=qlmd_path,
-        demo_mode=demo_mode,
-    )
-    for w in warnings:
-        sys.stderr.write(w + "\n")
-    if strict and warnings:
-        return 2, {"ok": False, "bundle_id": bid, "warnings": warnings}
-
-    view_path = bdir / "view.html"
-    atomic_write_text(view_path, view_html)
-    rebuild_global_shelf(paths, demo_mode=demo_mode)
-
-    return 0, {
+    res_out = {
         "ok": True,
         "bundle_id": bid,
         "version": vkey,
@@ -2019,6 +2342,8 @@ def cmd_publish(
         "index_html": str(root / "index.html"),
         "warnings": warnings,
     }
+    eff_hooks.on_after_publish(res_out, open_browser=open_browser)
+    return 0, res_out
 
 
 def cmd_inspect(
@@ -2026,22 +2351,39 @@ def cmd_inspect(
     bundle_id: str,
     paths: Dict[str, Any],
     ingest_downloads: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
     bdir = validate_bundle_id(bundle_id, paths["reports_root"])
     if bdir is None or not (bdir / "meta.json").is_file():
         return 1, {"ok": False, "error": f"Invalid or missing bundle_id: {bundle_id}"}
 
     ingest_res: Dict[str, Any] = {"ingested_files": 0, "updated_bundles": [], "quarantined": [], "skipped": 0}
     if ingest_downloads:
-        ingest_res = ingest_downloads_patches(paths, target_bundle_id=bundle_id)
+        ingest_res = ingest_downloads_patches(paths, target_bundle_id=bundle_id, hooks=eff_hooks)
 
-    meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
-    comments_obj = load_comments(bdir, bundle_id)
+    needs_catalog_update = False
+    with bundle_lock(bdir):
+        meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+        comments_obj = load_comments(bdir, bundle_id)
 
-    if ingest_res["ingested_files"] > 0:
-        view_html, _ = render_bundle_view_html(bdir, meta, comments_obj, qlmd_bin=paths.get("qlmd_bin"))
-        atomic_write_text(bdir / "view.html", view_html)
-        rebuild_global_shelf(paths)
+        if ingest_res["ingested_files"] > 0:
+            view_html, _ = render_bundle_view_html(
+                bdir,
+                meta,
+                comments_obj,
+                qlmd_bin=paths.get("qlmd_bin"),
+                paths=paths,
+                hooks=eff_hooks,
+                locale=eff_locale,
+            )
+            atomic_write_text(bdir / "view.html", view_html)
+            needs_catalog_update = True
+
+    if needs_catalog_update:
+        update_catalog_entry(paths, bundle_id, hooks=eff_hooks, locale=eff_locale)
 
     open_items: List[Dict[str, Any]] = []
     for c in comments_obj.get("comments") or []:
@@ -2093,27 +2435,90 @@ def cmd_seal_reopen(
     promoted_to: str = "",
     reason: str = "",
     force: bool = False,
+    hooks: Optional[BridgeHooks] = None,
+    locale: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
+    eff_hooks = hooks or DefaultBridgeHooks()
+    eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
     bdir = validate_bundle_id(bundle_id, paths["reports_root"])
     if bdir is None or not (bdir / "meta.json").is_file():
         return 1, {"ok": False, "error": f"Invalid or missing bundle_id: {bundle_id}"}
-    meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
-    comments_obj = load_comments(bdir, bundle_id)
-    if target_status == "sealed" and not force:
-        open_cnt = sum(
-            1
-            for c in (comments_obj.get("comments") or [])
-            if ((c.get("events") or [{}])[-1].get("state") != "resolved")
+    with bundle_lock(bdir):
+        meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+        comments_obj = load_comments(bdir, bundle_id)
+        if target_status == "sealed" and not force:
+            open_cnt = sum(
+                1
+                for c in (comments_obj.get("comments") or [])
+                if ((c.get("events") or [{}])[-1].get("state") != "resolved")
+            )
+            if open_cnt > 0:
+                return 2, {"ok": False, "error": f"{open_cnt} open comments remain; resolve or pass --force"}
+        meta["status"] = target_status
+        if target_status == "sealed" and promoted_to:
+            meta["promoted_to"] = promoted_to
+        if target_status == "voided" and reason:
+            meta["void_reason"] = reason.strip()
+        atomic_write_json(bdir / "meta.json", meta)
+        view_html, _ = render_bundle_view_html(
+            bdir,
+            meta,
+            comments_obj,
+            qlmd_bin=paths.get("qlmd_bin"),
+            paths=paths,
+            hooks=eff_hooks,
+            locale=eff_locale,
         )
-        if open_cnt > 0:
-            return 2, {"ok": False, "error": f"{open_cnt} open comments remain; resolve or pass --force"}
-    meta["status"] = target_status
-    if target_status == "sealed" and promoted_to:
-        meta["promoted_to"] = promoted_to
-    if target_status == "voided" and reason:
-        meta["void_reason"] = reason.strip()
-    atomic_write_json(bdir / "meta.json", meta)
-    view_html, _ = render_bundle_view_html(bdir, meta, comments_obj, qlmd_bin=paths.get("qlmd_bin"))
-    atomic_write_text(bdir / "view.html", view_html)
-    rebuild_global_shelf(paths)
+        atomic_write_text(bdir / "view.html", view_html)
+    update_catalog_entry(paths, bundle_id, hooks=eff_hooks, locale=eff_locale)
     return 0, {"ok": True, "bundle_id": bundle_id, "status": target_status}
+
+
+def cmd_doctor_anchors(paths: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Dry-run all active reviewing bundles to verify every comment block_id resolves against AST anchors."""
+    root: Path = paths["reports_root"]
+    checked = 0
+    mismatches: List[Dict[str, Any]] = []
+    builtin_blocks = {"blk-tldr", "blk-decisions", "blk-diff"}
+
+    for meta_path in sorted(root.glob("*/*/meta.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if meta.get("status") in ("sealed", "voided"):
+            continue
+        bdir = meta_path.parent
+        bid = str(meta.get("bundle_id") or f"{bdir.parent.name}/{bdir.name}")
+        latest = int(meta.get("latest") or 1)
+        vdir = bdir / f"v{latest}"
+        md_p = vdir / "report.md"
+        if not md_p.is_file():
+            continue
+        checked += 1
+        pre = preprocess_markdown(md_p.read_text(encoding="utf-8"))
+        _, headings, _ = compile_report_body(
+            clean_md=pre["clean_md"],
+            slots=pre["slots"],
+            version_dir=vdir,
+            version_num=latest,
+            asset_pool={},
+            qlmd_bin=paths.get("qlmd_bin"),
+        )
+        valid_ids = set(builtin_blocks) | {str(h.get("id") or "") for h in headings}
+        c_obj = load_comments(bdir, bid)
+        for c in c_obj.get("comments") or []:
+            blk = str(c.get("block_id") or "")
+            if blk and blk not in valid_ids:
+                mismatches.append({
+                    "bundle_id": bid,
+                    "short_id": c.get("short_id"),
+                    "block_id": blk,
+                    "available_headings": sorted(valid_ids - builtin_blocks),
+                })
+
+    return (0 if not mismatches else 1), {
+        "ok": not mismatches,
+        "checked_reviewing_bundles": checked,
+        "mismatches": mismatches,
+    }

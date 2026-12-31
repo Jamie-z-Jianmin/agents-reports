@@ -1,7 +1,18 @@
 (() => {
   "use strict";
-  const BAKED = window.__BAKED_STATE__;
-  const POOL = window.__ASSET_POOL__ || {};
+  const _readJsonScript = (id, fallback) => {
+    const node = document.getElementById(id);
+    if (node && node.textContent) {
+      try { return JSON.parse(node.textContent); } catch (_) {}
+    }
+    return fallback;
+  };
+  const BAKED = _readJsonScript("ar-baked-state", window.__BAKED_STATE__);
+  const POOL = _readJsonScript("ar-asset-pool", window.__ASSET_POOL__ || {});
+  const I18N = (BAKED && BAKED.i18n) || {};
+  const tr = (k, fb) => (I18N && I18N[k]) || fb;
+  const TOKEN_HEADER = (BAKED && BAKED.bridge_token_header) || "X-AR-Token";
+  const META_PREFIX = (BAKED && BAKED.bridge_meta_prefix) || "ar";
   const META = BAKED.meta;
   const BUNDLE_ID = META.bundle_id;
   const REVIEWER = BAKED.reviewer || "reviewer";
@@ -353,28 +364,29 @@
     const ids = openList.map((c) => c.short_id).join(" ") || "none";
     const decs = Object.entries(state.decisions).map(([k, v]) => `${k.replace(/^dec-/, "")}=${v}`).join(",");
     const attN = openList.reduce((acc, c) => acc + (Array.isArray(c.attachments) ? c.attachments.length : 0), 0);
-    return `agents-reports inspect ${BUNDLE_ID} --ingest-downloads --base-v ${META.latest} --open "${ids}" --decisions "${decs}"${attN ? ` --att ${attN}` : ""}`;
+    const baseInspect = (BAKED && BAKED.inspect_cmd_base) || `agents-reports inspect ${BUNDLE_ID}`;
+    return `${baseInspect} --ingest-downloads --base-v ${META.latest} --open "${ids}" --decisions "${decs}"${attN ? ` --att ${attN}` : ""}`;
   };
 
-  const BRIDGE_TOKEN = (document.querySelector('meta[name="ar-bridge-token"]') || {}).content || "";
-  const NATIVE_CAPTURE = ((document.querySelector('meta[name="ar-native-capture"]') || {}).content || "") === "1";
+  const BRIDGE_TOKEN = (document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]') || {}).content || "";
+  const NATIVE_CAPTURE = ((document.querySelector(`meta[name="${META_PREFIX}-native-capture"]`) || document.querySelector('meta[name="ar-native-capture"]') || {}).content || "") === "1";
   const IS_BRIDGE = !!BRIDGE_TOKEN && location.protocol.startsWith("http") && !DEMO_MODE;
   let watchTimer = null;
   let watchDeadline = 0;
 
   if (DEMO_MODE) {
-    el.btnSubmit.textContent = "Preview Payload";
+    el.btnSubmit.textContent = tr("preview_payload", "Preview Payload");
     if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Shift+C</kbd> Preview";
     const dlbl = document.getElementById("draft-status-label");
-    if (dlbl) dlbl.textContent = "Demo mode (local preview)";
+    if (dlbl) dlbl.textContent = tr("demo_preview_lbl", "Demo mode (local preview)");
   } else if (IS_BRIDGE) {
-    el.btnSubmit.textContent = "Submit Review";
+    el.btnSubmit.textContent = tr("submit_review", "Submit Review");
     el.btnSaveOnly.style.display = "";
     if (el.btnAttCapture && NATIVE_CAPTURE) el.btnAttCapture.style.display = "";
     if (el.btnAttPick) el.btnAttPick.style.display = "";
     if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Shift+C</kbd> Submit";
     const dlbl = document.getElementById("draft-status-label");
-    if (dlbl) dlbl.textContent = "Local bridge connected";
+    if (dlbl) dlbl.textContent = tr("bridge_connected", "Local bridge connected");
   }
 
   function downloadPatch() {
@@ -396,7 +408,7 @@
       if (Date.now() > watchDeadline) { stopVersionWatch(); return; }
       if (document.hidden) return;
       try {
-        const r = await fetch(`/api/report/status?bundle_id=${encodeURIComponent(BUNDLE_ID)}`, { headers: { "X-AR-Token": BRIDGE_TOKEN } });
+        const r = await fetch(`/api/report/status?bundle_id=${encodeURIComponent(BUNDLE_ID)}`, { headers: { [TOKEN_HEADER]: BRIDGE_TOKEN } });
         if (!r.ok) return;
         const st = await r.json();
         if (st.ok && Number(st.latest) > Number(META.latest)) {
@@ -424,8 +436,8 @@
     try {
       const r = await fetch("/api/report/submit", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-AR-Token": BRIDGE_TOKEN },
-        body: JSON.stringify({ patch: buildPatchObj(), dispatch: !!dispatch })
+        headers: { "Content-Type": "application/json", [TOKEN_HEADER]: BRIDGE_TOKEN },
+        body: JSON.stringify({ patch: buildPatchObj(), dispatch: !!dispatch, short_cmd: cmd })
       });
       const data = await r.json();
       if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
@@ -459,9 +471,9 @@
     const isVoid = state.status === "voided";
     const isSeal = state.status === "sealed";
     if (DEMO_MODE) {
-      el.btnSubmit.textContent = isVoid ? "Preview Void Payload" : (isSeal ? "Preview Seal Payload" : "Preview Payload");
+      el.btnSubmit.textContent = isVoid ? tr("preview_void_payload", "Preview Void Payload") : (isSeal ? tr("preview_seal_payload", "Preview Seal Payload") : tr("preview_payload", "Preview Payload"));
     } else if (IS_BRIDGE) {
-      el.btnSubmit.textContent = isVoid ? "Void & Notify" : (isSeal ? "Seal & Notify" : "Submit & Notify");
+      el.btnSubmit.textContent = isVoid ? tr("void_notify", "Void & Notify") : (isSeal ? tr("seal_notify", "Seal & Notify") : tr("submit_notify", "Submit & Notify"));
     } else {
       el.btnSubmit.textContent = isVoid ? "Export Void Patch" : (isSeal ? "Export Seal Patch" : "Export Patch & Copy");
     }
@@ -606,7 +618,7 @@
       const n = countOpen(blk);
       return `<button type="button" class="anchor-trigger ${n ? "has-open" : ""}" data-anchor-block="${esc(blk)}">${n ? `${n} open` : "+ Comment"}</button>`;
     };
-    const stTxt = state.status === "sealed" ? "Sealed" : (state.status === "voided" ? "Voided" : "In Review");
+    const stTxt = state.status === "sealed" ? tr("status_sealed", "Sealed") : (state.status === "voided" ? tr("status_voided", "Voided") : tr("status_reviewing", "In Review"));
     const tsFmt = fmtDateTime(vObj.created_at);
 
     let html = `
@@ -639,7 +651,7 @@
       }
 
       html += `<section class="a2ui-block" id="blk-tldr" data-block-id="blk-tldr">
-        <div class="block-head"><h2>Executive Summary</h2>${anchorBtn("blk-tldr")}</div>
+        <div class="block-head"><h2>${esc(tr("tldr_heading", "Executive Summary"))}</h2>${anchorBtn("blk-tldr")}</div>
         <ul class="prose-list">${(fm.tldr && fm.tldr.length ? fm.tldr : ["Review the full specification below."]).map((t) => `<li>${renderInlineMd(t)}</li>`).join("")}</ul>
         ${vObj.delta && vObj.delta.length ? `<div class="delta-strip"><div class="delta-strip-title" title="${esc(vObj.created_at)}">v${vNum} Changelog · ${esc(tsFmt)}</div><ul class="prose-list">${vObj.delta.map((d) => `<li>${renderInlineMd(d)}</li>`).join("")}</ul></div>` : ""}
       </section>`;
@@ -648,7 +660,7 @@
 
       if (vObj.decisions && vObj.decisions.length) {
         html += `<section class="a2ui-block" id="blk-decisions" data-block-id="blk-decisions">
-          <div class="block-head"><h2>Pending Decisions</h2>${anchorBtn("blk-decisions")}</div>
+          <div class="block-head"><h2>${esc(tr("decisions_heading", "Pending Decisions"))}</h2>${anchorBtn("blk-decisions")}</div>
           <div>${vObj.decisions.map((d) => {
             const cur = state.decisions[d.id] || d.default;
             const refLabel = d.ref ? (hMap.get(d.ref) || "Related section") : "";
@@ -1174,7 +1186,7 @@
     try {
       await fetch("/api/report/attachment", {
         method: "DELETE",
-        headers: { "Content-Type": "application/json", "X-AR-Token": BRIDGE_TOKEN },
+        headers: { "Content-Type": "application/json", [TOKEN_HEADER]: BRIDGE_TOKEN },
         body: JSON.stringify({ bundle_id: BUNDLE_ID, path: att.path })
       });
     } catch (_) {}
@@ -1245,7 +1257,7 @@
         const dataUrl = await downscaleScreenshotBlob(f);
         const r = await fetch("/api/report/attachment", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-AR-Token": BRIDGE_TOKEN },
+          headers: { "Content-Type": "application/json", [TOKEN_HEADER]: BRIDGE_TOKEN },
           body: JSON.stringify({ bundle_id: BUNDLE_ID, data_b64: dataUrl })
         });
         const data = await r.json();
@@ -1279,7 +1291,7 @@
       try {
         const r = await fetch("/api/report/capture", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-AR-Token": BRIDGE_TOKEN },
+          headers: { "Content-Type": "application/json", [TOKEN_HEADER]: BRIDGE_TOKEN },
           body: JSON.stringify({ bundle_id: BUNDLE_ID })
         });
         const data = await r.json();
@@ -1491,12 +1503,84 @@
 
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
   const themeBtn = document.getElementById("btn-theme-toggle");
-  const syncThemeTitle = () => {
+  const getEffectiveTheme = () => {
     const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    const cur = (metaScheme.content === "dark" || metaScheme.content === "light") ? metaScheme.content : sys;
-    themeBtn.title = cur === "dark" ? "Switch to light theme" : "Switch to dark theme";
+    return (metaScheme && (metaScheme.content === "dark" || metaScheme.content === "light")) ? metaScheme.content : sys;
+  };
+  const syncThemeTitle = () => {
+    const cur = getEffectiveTheme();
+    themeBtn.title = cur === "dark" ? tr("theme_to_light", "Switch to light theme") : tr("theme_to_dark", "Switch to dark theme");
   };
   syncThemeTitle();
+
+  let mermaidVendorFailed = false;
+  const renderMermaidFallback = (nodes) => {
+    nodes.forEach((node) => {
+      const src = typeof node._mermaidSrc === "string" ? node._mermaidSrc : (node.textContent || "");
+      node._mermaidSrc = src;
+      node.innerHTML = `<div class="comment-meta" style="margin-bottom:6px;">${esc(tr("mermaid_fallback", "Mermaid renderer unavailable; showing diagram source."))}</div><pre class="code-pre"><code>${esc(src)}</code></pre>`;
+    });
+  };
+  const renderMermaidBlocks = async () => {
+    const nodes = Array.from(el.surface.querySelectorAll(".mermaid"));
+    if (!nodes.length) return;
+    nodes.forEach((node) => {
+      if (typeof node._mermaidSrc !== "string") node._mermaidSrc = node.textContent || "";
+    });
+    if (typeof window.mermaid === "undefined") {
+      if (mermaidVendorFailed) renderMermaidFallback(nodes);
+      return;
+    }
+    const dark = getEffectiveTheme() === "dark";
+    nodes.forEach((node) => {
+      node.removeAttribute("data-processed");
+      node.textContent = node._mermaidSrc;
+    });
+    const resolveColor = (cssVar) => {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${cssVar})`;
+      document.body.appendChild(probe);
+      const val = getComputedStyle(probe).color;
+      probe.remove();
+      return val;
+    };
+    window.mermaid.initialize({
+      startOnLoad: false,
+      theme: "base",
+      themeVariables: {
+        darkMode: dark,
+        background: resolveColor("--bg-surface"),
+        primaryColor: resolveColor("--bg-subtle"),
+        primaryTextColor: resolveColor("--text-primary"),
+        primaryBorderColor: resolveColor("--border-strong"),
+        lineColor: resolveColor("--accent-pin"),
+        secondaryColor: resolveColor("--bg-canvas"),
+        tertiaryColor: resolveColor("--bg-hover"),
+        edgeLabelBackground: resolveColor("--bg-surface"),
+        textColor: resolveColor("--text-primary"),
+        nodeTextColor: resolveColor("--ink-heading"),
+        fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Segoe UI", sans-serif'
+      },
+      securityLevel: "strict"
+    });
+    try {
+      if (typeof window.mermaid.run === "function") await window.mermaid.run({ nodes });
+      else if (typeof window.mermaid.init === "function") window.mermaid.init(undefined, nodes);
+    } catch (_) {
+      renderMermaidFallback(nodes);
+    }
+  };
+  const mrmScript = document.querySelector('script[data-mermaid-vendor="1"]');
+  if (mrmScript) {
+    mrmScript.addEventListener("load", () => { renderMermaidBlocks(); });
+    mrmScript.addEventListener("error", () => {
+      mermaidVendorFailed = true;
+      renderMermaidFallback(Array.from(el.surface.querySelectorAll(".mermaid")));
+    });
+  }
+  const _origRenderSurface = renderSurface;
+  const _renderAllWithMermaid = () => { _origRenderSurface(); renderComments(); renderMermaidBlocks(); };
+
   themeBtn.addEventListener("click", () => {
     const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     let st = null; try { st = localStorage.getItem(TKEY); } catch (_) {}
@@ -1504,12 +1588,18 @@
     if (next === sys) { try { localStorage.removeItem(TKEY); } catch (_) {} metaScheme.content = "light dark"; }
     else { try { localStorage.setItem(TKEY, next); } catch (_) {} metaScheme.content = next; }
     syncThemeTitle();
+    renderMermaidBlocks();
   });
   window.addEventListener("storage", (ev) => {
     if (ev.key !== TKEY) return;
     metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
     syncThemeTitle();
+    renderMermaidBlocks();
   });
+  const _mqlDark = window.matchMedia("(prefers-color-scheme: dark)");
+  if (_mqlDark && typeof _mqlDark.addEventListener === "function") {
+    _mqlDark.addEventListener("change", () => { syncThemeTitle(); renderMermaidBlocks(); });
+  }
   if (!("closedBy" in HTMLDialogElement.prototype)) {
     [el.inspector, el.lightbox].forEach((d) => d.addEventListener("click", (ev) => {
       if (ev.target !== d) return;
@@ -1539,10 +1629,11 @@
     }
   });
 
-  renderAll();
+  _renderAllWithMermaid();
   initMultiSessionSidebar();
   const hadDraft = restoreComposerDraft();
   if (!hadDraft && window.matchMedia("(min-width: 1280px)").matches && isRailPinned()) {
     setRailOpen(true, false);
   }
+  window.addEventListener("DOMContentLoaded", () => { renderMermaidBlocks(); });
 })();

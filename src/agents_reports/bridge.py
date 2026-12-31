@@ -14,6 +14,7 @@ Security invariants enforced on every request:
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import html as html_lib
 import json
@@ -37,6 +38,7 @@ from agents_reports.compiler import (
     SCHEMA_REPORT,
     atomic_write_json,
     atomic_write_text,
+    bundle_lock,
     cmd_publish,
     compile_standalone_md_body,
     detect_image_meta,
@@ -49,9 +51,11 @@ from agents_reports.compiler import (
     rebuild_global_shelf,
     render_bundle_view_html,
     render_standalone_md_html,
+    safe_json_for_script,
+    update_catalog_entry,
     validate_bundle_id,
 )
-from agents_reports.hooks import HookDispatcher, build_submit_event
+from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks, HookDispatcher, build_submit_event
 from agents_reports.markdown_engine import slugify
 
 DEFAULT_HOST = "127.0.0.1"
@@ -59,11 +63,11 @@ DEFAULT_PORT = int(os.environ.get("AR_BRIDGE_PORT", "19850"))
 MAX_RECENT_DOCS = 30
 MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024
 MAX_ATTACHMENTS_PER_BUNDLE = 20
-BLOCKED_SEGMENTS = {".ssh", ".gnupg", ".aws", ".git"}
+BLOCKED_SEGMENTS = {".ssh", ".gnupg", ".aws", ".git", ".kube", ".config", ".git-credentials"}
 
 HTML_CSP = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "default-src 'none'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
@@ -72,7 +76,36 @@ HTML_CSP = (
     "object-src 'none'; "
     "base-uri 'none'"
 )
-SVG_SANDBOX_CSP = "sandbox; default-src 'none'"
+SVG_SANDBOX_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'"
+_INLINE_SCRIPT_RE = re.compile(r"<script(\b[^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
+
+
+def build_html_csp(html_bytes: bytes) -> str:
+    """Compute exact per-response SHA-256 script-src hashes so HTTP CSP never needs 'unsafe-inline' for scripts."""
+    text = html_bytes.decode("utf-8", errors="replace")
+    hashes: List[str] = []
+    for m in _INLINE_SCRIPT_RE.finditer(text):
+        attrs = m.group(1) or ""
+        if re.search(r"\bsrc\s*=", attrs, re.IGNORECASE):
+            continue
+        if re.search(r"\btype\s*=\s*[\"']application/json[\"']", attrs, re.IGNORECASE):
+            continue
+        digest = base64.b64encode(hashlib.sha256(m.group(2).encode("utf-8")).digest()).decode("ascii")
+        tok = f"'sha256-{digest}'"
+        if tok not in hashes:
+            hashes.append(tok)
+    script_src = "script-src 'self'" + ((" " + " ".join(hashes)) if hashes else "")
+    return (
+        "default-src 'none'; "
+        f"{script_src}; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "font-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "object-src 'none'; "
+        "base-uri 'none'"
+    )
 
 MD_ASSET_MIME = {
     ".png": "image/png",
@@ -110,7 +143,11 @@ BRIDGE_CAPABILITIES = [
 ]
 
 
-def _screencapture_bin() -> Optional[str]:
+def _screencapture_bin(hooks: Optional[BridgeHooks] = None) -> Optional[str]:
+    if hooks is not None:
+        custom = hooks.screencapture_bin()
+        if custom is not None:
+            return custom if (custom and os.path.isfile(custom) and os.access(custom, os.X_OK)) else None
     if sys.platform != "darwin":
         return None
     cand = os.environ.get("AR_SCREENCAPTURE_BIN", "/usr/sbin/screencapture")
@@ -119,9 +156,9 @@ def _screencapture_bin() -> Optional[str]:
     return None
 
 
-def get_or_create_token(cache_dir: Path) -> str:
+def get_or_create_token(cache_dir: Path, *, filename: str = ".bridge_token") -> str:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    token_file = cache_dir / ".bridge_token"
+    token_file = cache_dir / filename
     if token_file.exists():
         tok = token_file.read_text(encoding="utf-8").strip()
         if len(tok) >= 32:
@@ -135,9 +172,9 @@ def get_or_create_token(cache_dir: Path) -> str:
     return tok
 
 
-def write_bridge_state(cache_dir: Path, host: str, port: int) -> None:
+def write_bridge_state(cache_dir: Path, host: str, port: int, *, filename: str = "bridge.json") -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    state_file = cache_dir / "bridge.json"
+    state_file = cache_dir / filename
     atomic_write_text(
         state_file,
         json.dumps({"pid": os.getpid(), "host": host, "port": port, "started_at": time.time()}, indent=2) + "\n",
@@ -155,14 +192,20 @@ def _is_within_dirs(target: Path, allowed_dirs: List[Path]) -> bool:
     return False
 
 
-def validate_md_path(raw_path: str, allowed_dirs: List[Path]) -> Path:
+def validate_md_path(
+    raw_path: str,
+    allowed_dirs: List[Path],
+    *,
+    blocked_segments: Optional[set[str]] = None,
+) -> Path:
     """Validate that raw_path is an existing .md/.markdown file inside an explicitly allowed directory."""
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Invalid path")
     p = Path(raw_path).expanduser().resolve()
     if p.suffix.lower() not in (".md", ".markdown"):
         raise PermissionError("Only .md / .markdown files are allowed")
-    if any(seg in BLOCKED_SEGMENTS for seg in p.parts):
+    eff_blocked = BLOCKED_SEGMENTS if blocked_segments is None else (BLOCKED_SEGMENTS | blocked_segments)
+    if any(seg in eff_blocked for seg in p.parts):
         raise PermissionError("Access to sensitive directory is blocked")
     if not _is_within_dirs(p, allowed_dirs):
         raise PermissionError("Path outside explicitly allowlisted directories")
@@ -171,7 +214,12 @@ def validate_md_path(raw_path: str, allowed_dirs: List[Path]) -> Path:
     return p
 
 
-def validate_md_asset_path(doc_path: Path, raw_src: str) -> Tuple[Path, str]:
+def validate_md_asset_path(
+    doc_path: Path,
+    raw_src: str,
+    *,
+    blocked_segments: Optional[set[str]] = None,
+) -> Tuple[Path, str]:
     """Strictly confine Markdown asset reads inside `doc_path.parent` (blocks file://, absolute, and .. escapes)."""
     if not raw_src or "\x00" in raw_src:
         raise ValueError("Invalid asset path")
@@ -188,7 +236,8 @@ def validate_md_asset_path(doc_path: Path, raw_src: str) -> Tuple[Path, str]:
         resolved.relative_to(doc_dir)
     except ValueError:
         raise PermissionError("Asset path escapes document directory")
-    if any(seg in BLOCKED_SEGMENTS for seg in resolved.parts):
+    eff_blocked = BLOCKED_SEGMENTS if blocked_segments is None else (BLOCKED_SEGMENTS | blocked_segments)
+    if any(seg in eff_blocked for seg in resolved.parts):
         raise PermissionError("Asset in sensitive directory is blocked")
     ctype = MD_ASSET_MIME.get(resolved.suffix.lower())
     if not ctype:
@@ -376,9 +425,13 @@ class BridgeServer(ThreadingHTTPServer):
         cache_dir: Optional[Path] = None,
         on_submit_cmd: Optional[str] = None,
         qlmd_bin: Optional[Path] = None,
+        hooks: Optional[BridgeHooks] = None,
     ) -> None:
         self.auth_token = token
         self.reports_root = reports_root.resolve()
+        self.hooks: BridgeHooks = hooks or DefaultBridgeHooks()
+        self.blocked_segments = BLOCKED_SEGMENTS | set(getattr(self.hooks, "extra_blocked_segments", ()) or ())
+        self.accepted_patch_schemas = {SCHEMA_PATCH} | set(getattr(self.hooks, "accepted_patch_schemas", ()) or ())
         extra = [d.expanduser().resolve() for d in (allowed_dirs or [])]
         # Reports root is always allowlisted; additional dirs must be opted in explicitly
         deduped: List[Path] = []
@@ -475,7 +528,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
         elif is_html:
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", HTML_CSP)
+            self.send_header("Content-Security-Policy", build_html_csp(data))
         self.end_headers()
         self.wfile.write(data)
 
@@ -497,36 +550,54 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _token_headers(self) -> List[str]:
+        primary = getattr(self.server.hooks, "token_header", "X-AR-Token") or "X-AR-Token"
+        extras = list(getattr(self.server.hooks, "extra_token_headers", ()) or ())
+        out = [primary]
+        for h in ["X-AR-Token", *extras]:
+            if h and h not in out:
+                out.append(h)
+        return out
+
     def _require_auth(self) -> bool:
         origin = self._allowed_origin()
         if origin == "__DENY__":
             self._send_json(403, {"ok": False, "error": "Origin not allowed"})
             return False
-        tok = (self.headers.get("X-AR-Token") or "").strip()
+        tok = ""
+        for hdr in self._token_headers():
+            cand = (self.headers.get(hdr) or "").strip()
+            if cand:
+                tok = cand
+                break
         if not tok or not hmac.compare_digest(tok, self.server.auth_token):
-            self._send_json(403, {"ok": False, "error": "Invalid or missing X-AR-Token"})
+            primary = getattr(self.server.hooks, "token_header", "X-AR-Token") or "X-AR-Token"
+            self._send_json(403, {"ok": False, "error": f"Invalid or missing {primary}"})
             return False
         return True
 
     def _inject_bridge_meta(self, html_text: str, *, include_recent_md: bool = False) -> str:
-        native_cap = "1" if _screencapture_bin() is not None else "0"
+        native_cap = "1" if _screencapture_bin(self.server.hooks) is not None else "0"
+        prefix = getattr(self.server.hooks, "meta_prefix", "ar") or "ar"
+        win_prefix = getattr(self.server.hooks, "window_prefix", "AR") or "AR"
+        tok_hdr = getattr(self.server.hooks, "token_header", "X-AR-Token") or "X-AR-Token"
         meta_tag = (
-            f'  <meta name="ar-bridge-token" content="{self.server.auth_token}">\n'
-            f'  <meta name="ar-bridge-port" content="{self.server.server_port}">\n'
-            f'  <meta name="ar-native-capture" content="{native_cap}">\n'
+            f'  <meta name="{prefix}-bridge-token" content="{self.server.auth_token}">\n'
+            f'  <meta name="{prefix}-bridge-port" content="{self.server.server_port}">\n'
+            f'  <meta name="{prefix}-native-capture" content="{native_cap}">\n'
         )
         if include_recent_md:
-            recent_json = json.dumps(
-                self.server.recent_docs.list_docs(self.server.allowed_dirs),
-                ensure_ascii=False,
-            ).replace("</", "<\\/")
-            tok_js = json.dumps(self.server.auth_token)
+            recent_json = safe_json_for_script(
+                self.server.recent_docs.list_docs(self.server.allowed_dirs)
+            )
+            tok_js = safe_json_for_script(self.server.auth_token)
+            hdr_js = safe_json_for_script(tok_hdr)
             meta_tag += (
-                f"  <script>window.__AR_RECENT_MD__ = {recent_json};\n"
-                f"  window.__AR_MD_BRIDGE__ = {{\n"
-                f"    recent: () => fetch('/api/md/recent', {{ headers: {{ 'X-AR-Token': {tok_js} }} }}).then(r => r.json()),\n"
-                f"    pin: (path, pinned) => fetch('/api/md/pin', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json', 'X-AR-Token': {tok_js} }}, body: JSON.stringify({{ path, pinned }}) }}).then(r => r.json()),\n"
-                f"    remove: (path) => fetch('/api/md/remove', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json', 'X-AR-Token': {tok_js} }}, body: JSON.stringify({{ path }}) }}).then(r => r.json())\n"
+                f"  <script>window.__{win_prefix}_RECENT_MD__ = {recent_json};\n"
+                f"  window.__{win_prefix}_MD_BRIDGE__ = {{\n"
+                f"    recent: () => fetch('/api/md/recent', {{ headers: {{ [{hdr_js}]: {tok_js} }} }}).then(r => r.json()),\n"
+                f"    pin: (path, pinned) => fetch('/api/md/pin', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json', [{hdr_js}]: {tok_js} }}, body: JSON.stringify({{ path, pinned }}) }}).then(r => r.json()),\n"
+                f"    remove: (path) => fetch('/api/md/remove', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json', [{hdr_js}]: {tok_js} }}, body: JSON.stringify({{ path }}) }}).then(r => r.json())\n"
                 f"  }};</script>\n"
             )
         if "</head>" in html_text:
@@ -550,27 +621,33 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
+        allow_hdrs = ", ".join(["Content-Type", *self._token_headers()])
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-AR-Token")
+        self.send_header("Access-Control-Allow-Headers", allow_hdrs)
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self) -> None:
-        self.server.touch()
         if not self._host_allowed():
             self._send_json(403, {"ok": False, "error": "Host not allowed"})
             return
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/api/health", "/api/report/status"):
+            self.server.touch()
 
         if parsed.path == "/api/health":
-            self._send_json(200, {
+            payload: Dict[str, Any] = {
                 "ok": True,
                 "pid": os.getpid(),
                 "port": self.server.server_port,
-                "native_capture": _screencapture_bin() is not None,
-                "capabilities": BRIDGE_CAPABILITIES,
-            })
+                "native_capture": _screencapture_bin(self.server.hooks) is not None,
+                "capabilities": list(BRIDGE_CAPABILITIES),
+            }
+            extra_h = self.server.hooks.health_extra(self.server)
+            if isinstance(extra_h, dict):
+                payload.update(extra_h)
+            self._send_json(200, payload)
             return
 
         if parsed.path in ("/", "/reports"):
@@ -710,7 +787,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(403, {"ok": False, "error": "Path escapes reports root"})
             return
-        if any(seg in BLOCKED_SEGMENTS for seg in target.parts):
+        if any(seg in self.server.blocked_segments for seg in target.parts):
             self._send_json(403, {"ok": False, "error": "Access to sensitive directory is blocked"})
             return
         if not target.is_file():
@@ -742,7 +819,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(query)
         raw_path = (qs.get("path") or [""])[0].strip()
         try:
-            p = validate_md_path(raw_path, self.server.allowed_dirs)
+            p = validate_md_path(raw_path, self.server.allowed_dirs, blocked_segments=self.server.blocked_segments)
         except FileNotFoundError as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
             return
@@ -754,12 +831,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 d.get("path") == str(p) and d.get("pinned")
                 for d in self.server.recent_docs.list_docs(self.server.allowed_dirs)
             )
+            mrm_path = self.server.cache_dir / "mermaid.min.js"
+            if not mrm_path.is_file():
+                vendor_mrm = self.server.reports_root / "_vendor" / "mermaid.min.js"
+                if vendor_mrm.is_file():
+                    mrm_path = vendor_mrm
             html_text = render_standalone_md_html(
                 p,
                 qlmd_bin=self.server.qlmd_bin,
-                mermaid_js_path=self.server.cache_dir / "mermaid.min.js",
+                mermaid_js_path=mrm_path,
                 http_mode=True,
                 is_pinned=pinned,
+                hooks=self.server.hooks,
             )
             tm = re.search(r"<title>(.*?)\s*·\s*Agents Reports</title>", html_text)
             doc_title = html_lib.unescape(tm.group(1).strip()) if tm else p.stem
@@ -771,6 +854,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _serve_mermaid_js(self) -> None:
         mrm = self.server.cache_dir / "mermaid.min.js"
+        if not mrm.is_file():
+            vendor_mrm = self.server.reports_root / "_vendor" / "mermaid.min.js"
+            if vendor_mrm.is_file():
+                mrm = vendor_mrm
         if not mrm.is_file():
             self._send_json(404, {"ok": False, "error": "mermaid.min.js not cached; run `agents-reports fetch-mermaid`"})
             return
@@ -786,8 +873,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         raw_doc = (qs.get("doc") or [""])[0]
         raw_src = (qs.get("src") or [""])[0]
         try:
-            doc_p = validate_md_path(raw_doc, self.server.allowed_dirs)
-            asset_p, ctype = validate_md_asset_path(doc_p, raw_src)
+            doc_p = validate_md_path(raw_doc, self.server.allowed_dirs, blocked_segments=self.server.blocked_segments)
+            asset_p, ctype = validate_md_asset_path(doc_p, raw_src, blocked_segments=self.server.blocked_segments)
             data = asset_p.read_bytes()
         except FileNotFoundError as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
@@ -812,7 +899,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(query)
         raw_path = (qs.get("path") or [""])[0]
         try:
-            p = validate_md_path(raw_path, self.server.allowed_dirs)
+            p = validate_md_path(raw_path, self.server.allowed_dirs, blocked_segments=self.server.blocked_segments)
             st = p.stat()
             content = p.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError as exc:
@@ -848,7 +935,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "content must be string"})
             return
         try:
-            p = validate_md_path(raw_path, self.server.allowed_dirs)
+            p = validate_md_path(raw_path, self.server.allowed_dirs, blocked_segments=self.server.blocked_segments)
         except FileNotFoundError as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
             return
@@ -902,7 +989,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         try:
-            p = validate_md_path(str(body.get("path") or ""), self.server.allowed_dirs)
+            p = validate_md_path(
+                str(body.get("path") or ""),
+                self.server.allowed_dirs,
+                blocked_segments=self.server.blocked_segments,
+            )
             pinned = self.server.recent_docs.set_pin(p, bool(body.get("pinned", True)))
             self._send_json(200, {"ok": True, "path": str(p), "pinned": pinned})
         except FileNotFoundError as exc:
@@ -930,7 +1021,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         try:
-            p = validate_md_path(str(body.get("path") or ""), self.server.allowed_dirs)
+            p = validate_md_path(
+                str(body.get("path") or ""),
+                self.server.allowed_dirs,
+                blocked_segments=self.server.blocked_segments,
+            )
         except FileNotFoundError as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
             return
@@ -1045,7 +1140,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
         dispatch = bool(body.get("dispatch", True))
 
-        if not isinstance(patch, dict) or patch.get("schema") != SCHEMA_PATCH:
+        if not isinstance(patch, dict) or patch.get("schema") not in self.server.accepted_patch_schemas:
             self._send_json(400, {"ok": False, "error": "Invalid patch schema"})
             return
         bid = str(patch.get("bundle_id") or "").strip()
@@ -1054,45 +1149,56 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": f"Invalid or missing bundle_id: {bid}"})
             return
 
-        with self.server.write_lock:
-            try:
-                base = load_comments(bdir, bid)
-                merged, added = merge_comments_patch(base, patch)
-                comments_path = bdir / "comments.json"
-                atomic_write_json(comments_path, merged)
+        paths = get_paths(
+            reports_dir=str(self.server.reports_root),
+            cache_dir=str(self.server.cache_dir),
+            qlmd_bin=str(self.server.qlmd_bin) if self.server.qlmd_bin else None,
+        )
+        try:
+            with self.server.write_lock:
+                with bundle_lock(bdir):
+                    base = load_comments(bdir, bid)
+                    merged, added = merge_comments_patch(base, patch)
+                    comments_path = bdir / "comments.json"
+                    atomic_write_json(comments_path, merged)
 
-                meta_p = bdir / "meta.json"
-                meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                if patch.get("status") in ("reviewing", "sealed", "voided"):
-                    changed = False
-                    if meta.get("status") != patch["status"]:
-                        meta["status"] = patch["status"]
-                        changed = True
-                    if patch.get("status") == "voided" and patch.get("void_reason"):
-                        meta["void_reason"] = str(patch["void_reason"]).strip()
-                        changed = True
-                    if changed:
-                        atomic_write_json(meta_p, meta)
+                    meta_p = bdir / "meta.json"
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if patch.get("status") in ("reviewing", "sealed", "voided"):
+                        changed = False
+                        if meta.get("status") != patch["status"]:
+                            meta["status"] = patch["status"]
+                            changed = True
+                        if patch.get("status") == "voided" and patch.get("void_reason"):
+                            meta["void_reason"] = str(patch["void_reason"]).strip()
+                            changed = True
+                        if changed:
+                            atomic_write_json(meta_p, meta)
 
-                paths = get_paths(
-                    reports_dir=str(self.server.reports_root),
-                    cache_dir=str(self.server.cache_dir),
-                    qlmd_bin=str(self.server.qlmd_bin) if self.server.qlmd_bin else None,
-                )
-                view_html, _ = render_bundle_view_html(bdir, meta, merged, qlmd_bin=self.server.qlmd_bin)
-                atomic_write_text(bdir / "view.html", view_html)
-                rebuild_global_shelf(paths)
-            except Exception as exc:
-                self._send_json(500, {"ok": False, "error": f"Persist failed: {exc}"})
-                return
+                    view_html, _ = render_bundle_view_html(
+                        bdir,
+                        meta,
+                        merged,
+                        qlmd_bin=self.server.qlmd_bin,
+                        paths=paths,
+                        hooks=self.server.hooks,
+                    )
+                    atomic_write_text(bdir / "view.html", view_html)
+                # Strict non-nested lock hierarchy: .bundle.lock is released before acquiring .catalog.lock
+                update_catalog_entry(paths, bid, hooks=self.server.hooks)
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": f"Persist failed: {exc}"})
+            return
 
-        # Recompute event strictly server-side; client-supplied short_cmd is completely ignored
+        # Recompute event strictly server-side; client-supplied short_cmd is never executed
+        inspect_cmd = self.server.hooks.inspect_cmd(bid)
         event = build_submit_event(
             bundle_id=bid,
             version=int(meta.get("latest") or 1),
             status=str(meta.get("status") or "reviewing"),
             comments_obj=merged,
             comments_path=comments_path,
+            inspect_cmd=inspect_cmd,
         )
         resp_payload: Dict[str, Any] = {
             "ok": True,
@@ -1106,13 +1212,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "route": "saved_only",
         }
         if dispatch:
-            dres = self.server.hook_dispatcher.dispatch_async(
+            short_cmd = str(body.get("short_cmd") or "").strip() or event["inspect_cmd"]
+            custom_res = self.server.hooks.deliver_review(
                 event,
-                jobs_store=self.server.report_jobs,
-                jobs_lock=self.server.jobs_lock,
-                cwd=self.server.reports_root,
+                server=self.server,
+                meta=meta,
+                comments_obj=merged,
+                patch=patch,
+                short_cmd=short_cmd,
+                dispatch=True,
             )
-            resp_payload.update(dres)
+            if isinstance(custom_res, dict):
+                resp_payload.update(custom_res)
+            else:
+                dres = self.server.hook_dispatcher.dispatch_async(
+                    event,
+                    jobs_store=self.server.report_jobs,
+                    jobs_lock=self.server.jobs_lock,
+                    cwd=self.server.reports_root,
+                )
+                resp_payload.update(dres)
         self._send_json(200, resp_payload)
 
     def _persist_attachment(self, bdir: Path, raw: bytes) -> Dict[str, Any]:
@@ -1223,7 +1342,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _handle_report_capture(self) -> None:
         if not self._require_auth():
             return
-        sc_bin = _screencapture_bin()
+        sc_bin = _screencapture_bin(self.server.hooks)
         if sc_bin is None:
             self._send_json(501, {"ok": False, "error": "Native macOS screencapture is unavailable on this platform"})
             return
@@ -1280,18 +1399,26 @@ def run_server(
     qlmd_bin: Optional[Path] = None,
     idle_timeout_sec: int = 0,
     open_browser: bool = False,
+    hooks: Optional[BridgeHooks] = None,
 ) -> int:
     if host not in ("127.0.0.1", "localhost", "::1"):
         sys.stderr.write("Error: agents-reports serve only binds to loopback hosts (127.0.0.1 / localhost / ::1).\n")
         return 1
 
+    eff_hooks = hooks or DefaultBridgeHooks()
+    tok_fn = getattr(eff_hooks, "token_filename", ".bridge_token") or ".bridge_token"
+    state_fn = getattr(eff_hooks, "state_filename", "bridge.json") or "bridge.json"
+
     cdir = (cache_dir or get_cache_dir()).resolve()
     reports_root = reports_root.expanduser().resolve()
     reports_root.mkdir(parents=True, exist_ok=True)
     if not (reports_root / "index.html").is_file():
-        rebuild_global_shelf(get_paths(reports_dir=str(reports_root), cache_dir=str(cdir)))
+        rebuild_global_shelf(
+            get_paths(reports_dir=str(reports_root), cache_dir=str(cdir)),
+            hooks=eff_hooks,
+        )
 
-    token = get_or_create_token(cdir)
+    token = get_or_create_token(cdir, filename=tok_fn)
     server = BridgeServer(
         (host, port),
         BridgeHandler,
@@ -1301,8 +1428,9 @@ def run_server(
         cache_dir=cdir,
         on_submit_cmd=on_submit_cmd,
         qlmd_bin=qlmd_bin,
+        hooks=eff_hooks,
     )
-    write_bridge_state(cdir, host, server.server_port)
+    write_bridge_state(cdir, host, server.server_port, filename=state_fn)
 
     stop_event = threading.Event()
 
@@ -1333,7 +1461,7 @@ def run_server(
         server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
-        state_file = cdir / "bridge.json"
+        state_file = cdir / state_fn
         try:
             if state_file.exists():
                 cur = json.loads(state_file.read_text(encoding="utf-8"))

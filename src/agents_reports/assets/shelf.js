@@ -1,5 +1,17 @@
 (() => {
   "use strict";
+  const _readJsonScript = (id, fallback) => {
+    const node = document.getElementById(id);
+    if (node && node.textContent) {
+      try { return JSON.parse(node.textContent); } catch (_) {}
+    }
+    return fallback;
+  };
+  const SHELF_CFG = _readJsonScript("ar-shelf-config", {});
+  const I18N = SHELF_CFG.i18n || {};
+  const tr = (k, fb) => (I18N && I18N[k]) || fb;
+  const META_PREFIX = SHELF_CFG.bridgeMetaPrefix || "ar";
+  const WIN_PREFIX = SHELF_CFG.bridgeWindowPrefix || "AR";
   const CAT = window.__AGENTS_REPORTS_CATALOG__ || { bundles: [], sessions: [] };
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const fmtDateTime = (raw) => {
@@ -21,16 +33,17 @@
   const TKEY = "ar-color-scheme";
   let initLayout = "grid";
   try { const saved = localStorage.getItem(LKEY); if (saved === "grid" || saved === "list") initLayout = saved; } catch (_) {}
-  const bridgeMetaTok = document.querySelector('meta[name="ar-bridge-token"]');
+  const bridgeMetaTok = document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]');
   const BRIDGE_TOKEN = (bridgeMetaTok && bridgeMetaTok.content) || "";
-  const MD_BRIDGE = window.__AR_MD_BRIDGE__ || null;
+  const MD_BRIDGE = window[`__${WIN_PREFIX}_MD_BRIDGE__`] || window.__AR_MD_BRIDGE__ || null;
   const HAS_MD_BRIDGE = Boolean(MD_BRIDGE && BRIDGE_TOKEN && (window.location.protocol === "http:" || window.location.protocol === "https:"));
+  const initRecentMd = window[`__${WIN_PREFIX}_RECENT_MD__`] || window.__AR_RECENT_MD__;
   const st = {
     q: "",
     scope: { type: "all", value: "" },
     tab: "latest",
     layout: initLayout,
-    mdDocs: Array.isArray(window.__AR_RECENT_MD__) ? window.__AR_RECENT_MD__ : []
+    mdDocs: Array.isArray(initRecentMd) ? initRecentMd : []
   };
   const sessOf = (b) => b.active_session || { agent: "agent", session_id: "unbound", session_short: "main", session_title: "Unbound session", resume_cmd: "" };
   const isActiveReport = (b) => b.status !== "sealed" && b.status !== "voided";
@@ -118,18 +131,18 @@
 
   function scopeLabel() {
     const sc = st.scope;
-    if (sc.type === "reviewing") return "In Review";
-    if (sc.type === "sealed") return "Sealed";
-    if (sc.type === "voided") return "Voided";
+    if (sc.type === "reviewing") return tr("status_reviewing", "In Review");
+    if (sc.type === "sealed") return tr("status_sealed", "Sealed");
+    if (sc.type === "voided") return tr("status_voided", "Voided");
     if (sc.type === "agent") return sc.value;
     if (sc.type === "project") return sc.value;
-    return "All Active";
+    return tr("all_active", "All Active");
   }
 
   function statusBadgeHtml(b) {
-    if (b.status === "sealed") return `<span class="state-label sealed">Sealed</span>`;
-    if (b.status === "voided") return `<span class="state-label voided">Voided</span>`;
-    return `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} open` : "In Review"}</span>`;
+    if (b.status === "sealed") return `<span class="state-label sealed">${esc(tr("status_sealed", "Sealed"))}</span>`;
+    if (b.status === "voided") return `<span class="state-label voided">${esc(tr("status_voided", "Voided"))}</span>`;
+    return `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} ${esc(tr("open", "open"))}` : esc(tr("status_reviewing", "In Review"))}</span>`;
   }
 
   function cardHtml(b) {
