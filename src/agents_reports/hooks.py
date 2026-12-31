@@ -57,6 +57,8 @@ class BridgeHooks(Protocol):
 
     def screencapture_bin(self) -> Optional[str]: ...
 
+    def resolve_live_session_title(self, *, agent: str, session_id: str) -> Optional[str]: ...
+
 
 class DefaultBridgeHooks:
     """Default OSS hooks implementation with standard AR headers and zero host coupling."""
@@ -107,6 +109,9 @@ class DefaultBridgeHooks:
         return {}
 
     def screencapture_bin(self) -> Optional[str]:
+        return None
+
+    def resolve_live_session_title(self, *, agent: str, session_id: str) -> Optional[str]:
         return None
 
 

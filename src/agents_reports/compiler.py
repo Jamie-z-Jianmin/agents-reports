@@ -1921,7 +1921,11 @@ def render_standalone_md_html(
 
 
 def _build_bundle_catalog_entry(
-    bdir: Path, meta: Dict[str, Any], *, demo_mode: bool = False
+    bdir: Path,
+    meta: Dict[str, Any],
+    *,
+    demo_mode: bool = False,
+    hooks: Optional[BridgeHooks] = None,
 ) -> Dict[str, Any]:
     bid = str(meta.get("bundle_id") or f"{bdir.parent.name}/{bdir.name}")
     latest = int(meta.get("latest") or 1)
@@ -1940,6 +1944,18 @@ def _build_bundle_catalog_entry(
     active_sess = dict(meta.get("active_session") or {})
     if "harness" in active_sess and "agent" not in active_sess:
         active_sess["agent"] = active_sess["harness"]
+    if hooks is not None and not demo_mode:
+        sid = str(active_sess.get("session_id") or "").strip()
+        ag = str(active_sess.get("agent") or active_sess.get("harness") or "agent").strip()
+        if sid and sid != "unbound":
+            resolver = getattr(hooks, "resolve_live_session_title", None)
+            if callable(resolver):
+                try:
+                    live_title = resolver(agent=ag, session_id=sid)
+                    if isinstance(live_title, str) and live_title.strip():
+                        active_sess["session_title"] = live_title.strip()
+                except Exception:
+                    pass
     latest_vmeta = (meta.get("versions") or {}).get(f"v{latest}") or {}
     project = str(meta.get("project") or bdir.parent.name)
     ws_path = f"~/projects/{project}" if demo_mode else str(meta.get("workspace_path") or f"~/projects/{project}")
@@ -2149,12 +2165,12 @@ def update_catalog_entry(
             for meta_path in sorted(root.glob("*/*/meta.json")):
                 try:
                     m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                    items.append(_build_bundle_catalog_entry(meta_path.parent, m_obj, demo_mode=demo_mode))
+                    items.append(_build_bundle_catalog_entry(meta_path.parent, m_obj, demo_mode=demo_mode, hooks=eff_hooks))
                 except Exception:
                     continue
         else:
             meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
-            new_entry = _build_bundle_catalog_entry(bdir, meta, demo_mode=demo_mode)
+            new_entry = _build_bundle_catalog_entry(bdir, meta, demo_mode=demo_mode, hooks=eff_hooks)
             items = [b for b in existing["bundles"] if isinstance(b, dict) and b.get("bundle_id") != bundle_id]
             items.append(new_entry)
 
@@ -2201,7 +2217,7 @@ def rebuild_global_shelf(
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            items.append(_build_bundle_catalog_entry(meta_path.parent, meta, demo_mode=demo_mode))
+            items.append(_build_bundle_catalog_entry(meta_path.parent, meta, demo_mode=demo_mode, hooks=eff_hooks))
 
         items.sort(key=lambda x: (x["updated_at"], x["bundle_id"]), reverse=True)
         catalog_obj = {
