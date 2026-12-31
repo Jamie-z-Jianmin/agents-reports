@@ -2,7 +2,7 @@
 
 All notable changes to `agents-reports` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2027-01-01
 
 ### Added
 - **Trilingual UI (`en` / `zh-Hant` / `zh-Hans`)**: complete key-aligned dictionaries in `i18n.py`, live `#btn-lang-toggle` switcher across shelf, report view, and `/md` editor with `localStorage["ar-locale"]` persistence and cross-tab sync, plus `README.zh-CN.md`.

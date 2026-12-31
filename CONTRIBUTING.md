@@ -18,9 +18,10 @@ Before opening a pull request, make sure both gates pass locally:
    ```bash
    uv run --with-editable '.[dev]' pytest -v
    ```
-2. **OSS hygiene gate**:
+2. **OSS hygiene & release gates**:
    ```bash
    python3 scripts/audit_oss_hygiene.py
+   python3 scripts/oss_gate.py --skip-gitleaks
    ```
 
 ## Design & Coding Conventions
