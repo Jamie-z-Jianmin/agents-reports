@@ -8,6 +8,33 @@
     return fallback;
   };
   const CFG = _readJsonScript("ar-md-config", window.__AR_MD_CONFIG__ || {});
+  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
+  const LOCALE_KEY = "ar-locale";
+  const I18N_BUNDLES = CFG.i18n_bundles || {};
+  let curLocale = CFG.locale || "en";
+  try {
+    const savedLoc = localStorage.getItem(LOCALE_KEY);
+    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
+  } catch (_) {}
+  const tr = (k, fb) => {
+    const dict = I18N_BUNDLES[curLocale] || CFG.i18n || {};
+    return dict[k] || fb;
+  };
+  const applyStaticI18n = () => {
+    document.documentElement.lang = tr("lang", curLocale);
+    document.querySelectorAll("[data-i18n]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n"), "");
+      if (val) n.textContent = val;
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-title"), "");
+      if (val) n.title = val;
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
+      if (val) n.placeholder = val;
+    });
+  };
   const TOKEN_HEADER = CFG.bridgeTokenHeader || "X-AR-Token";
   const META_PREFIX = CFG.bridgeMetaPrefix || "ar";
   const metaTok = document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]');
@@ -179,11 +206,11 @@
   const renderToc = () => {
     if (!tocPanel) return;
     if (!headings.length) {
-      tocPanel.innerHTML = `<div class="toc-group-lbl">Outline</div><p class="comment-meta" style="padding:8px 12px;">No headings in this document.</p>`;
+      tocPanel.innerHTML = `<div class="toc-group-lbl">${esc(tr("outline", "Outline"))}</div><p class="comment-meta" style="padding:8px 12px;">${esc(tr("no_headings", "No headings in this document."))}</p>`;
       return;
     }
     const minLvl = Math.min(...headings.map((h) => Number(h.level) || 2));
-    tocPanel.innerHTML = `<div class="toc-group-lbl">Outline</div>` + headings.map((h, i) => {
+    tocPanel.innerHTML = `<div class="toc-group-lbl">${esc(tr("outline", "Outline"))}</div>` + headings.map((h, i) => {
       const pad = Math.min(3, Math.max(0, (Number(h.level) || 2) - minLvl)) * 12;
       return `<button type="button" class="toc-item${i === activeTocIdx ? " is-active" : ""}" data-jump-id="${esc(h.id)}" data-toc-idx="${i}" style="padding-left:${12 + pad}px;" title="${esc(h.text)}"><span>${esc(h.text)}</span></button>`;
     }).join("");
@@ -213,7 +240,7 @@
     const kw = q.trim().toLowerCase();
     const list = recentDocsCache.filter((d) => !kw || `${d.title} ${d.filename} ${d.compact_path}`.toLowerCase().includes(kw));
     if (!list.length) {
-      host.innerHTML = `<p class="comment-meta" style="padding:8px 10px;">No other recent files.</p>`;
+      host.innerHTML = `<p class="comment-meta" style="padding:8px 10px;">${esc(tr("no_other_recent", "No other recent files."))}</p>`;
       return;
     }
     host.innerHTML = list.map((d) => {
@@ -232,7 +259,7 @@
       if (res.ok && data.ok && Array.isArray(data.docs)) {
         recentDocsCache = data.docs;
         const tabLbl = document.getElementById("lbl-recent-tab");
-        if (tabLbl) tabLbl.textContent = `Recent (${data.docs.length})`;
+        if (tabLbl) tabLbl.textContent = `${tr("recent", "Recent")} (${data.docs.length})`;
         const inp = document.getElementById("md-recent-search");
         renderRecentList(inp ? inp.value : "");
       }
@@ -253,7 +280,7 @@
   const btnPin = document.getElementById("btn-toggle-pin");
   const syncPinBtn = () => {
     if (!btnPin) return;
-    btnPin.textContent = isPinned ? "Pinned" : "Pin";
+    btnPin.textContent = isPinned ? tr("pinned", "Pinned") : tr("pin_file", "Pin");
     btnPin.classList.toggle("is-active", isPinned);
     btnPin.setAttribute("aria-pressed", isPinned ? "true" : "false");
   };
@@ -576,6 +603,29 @@
     }
   }
 
+  const langBtn = document.getElementById("btn-lang-toggle");
+  const setLocale = (loc, persist) => {
+    if (!I18N_BUNDLES[loc]) return;
+    curLocale = loc;
+    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
+    applyStaticI18n();
+    syncThemeTitle();
+    syncPinBtn();
+    renderToc();
+    const tabLbl = document.getElementById("lbl-recent-tab");
+    if (tabLbl) tabLbl.textContent = recentDocsCache.length ? `${tr("recent", "Recent")} (${recentDocsCache.length})` : tr("recent", "Recent");
+  };
+  if (langBtn) {
+    langBtn.addEventListener("click", () => {
+      const idx = LOCALE_ORDER.indexOf(curLocale);
+      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
+    });
+  }
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); }
+  });
+
+  applyStaticI18n();
   renderMermaidBlocks();
   initMdSseBus();
 })();

@@ -169,7 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--demo", action="store_true", help="Build static demo showcase (modal preview, synthetic paths)")
     p_pub.add_argument("--qlmd", action="store_true", help="Optional macOS qlmarkdown_cli fast-path")
     p_pub.add_argument("--force-recompile-sealed", action="store_true", help="Override sealed/voided freeze guard")
-    p_pub.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
+    p_pub.add_argument("--locale", default="", help="UI locale (en, zh-Hant, or zh-Hans)")
 
     p_ins = sub.add_parser("inspect", help="Ingest Downloads patches and print open review items")
     p_ins.add_argument("bundle_id")
@@ -198,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx = sub.add_parser("rebuild-index", help="Rebuild catalog.js and index.html from all meta.json")
     p_idx.add_argument("--reports-dir", default="")
     p_idx.add_argument("--demo", action="store_true", help="Build static demo shelf with synthetic paths")
-    p_idx.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
+    p_idx.add_argument("--locale", default="", help="UI locale (en, zh-Hant, or zh-Hans)")
 
     p_doc = sub.add_parser("doctor", help="Audit active bundles for anchor integrity")
     p_doc.add_argument("--check-anchors", action="store_true", help="Dry-run reviewing bundles and check comment block_id anchors")
@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--redact", action="store_true", help="Strip local paths, session IDs, and private metadata")
     p_exp.add_argument("--out", default="", help="Output HTML path")
     p_exp.add_argument("--reports-dir", default="")
-    p_exp.add_argument("--locale", default="", help="UI locale (en or zh-Hant)")
+    p_exp.add_argument("--locale", default="", help="UI locale (en, zh-Hant, or zh-Hans)")
 
     p_srv = sub.add_parser("serve", help="Run local 127.0.0.1 bridge for live persistence & /md editing")
     p_srv.add_argument("--reports-dir", default="", help="Root directory for compiled reports (default: ./reports)")

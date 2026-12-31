@@ -8,8 +8,33 @@
     return fallback;
   };
   const SHELF_CFG = _readJsonScript("ar-shelf-config", {});
-  const I18N = SHELF_CFG.i18n || {};
-  const tr = (k, fb) => (I18N && I18N[k]) || fb;
+  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
+  const LOCALE_KEY = "ar-locale";
+  const I18N_BUNDLES = SHELF_CFG.i18n_bundles || {};
+  let curLocale = SHELF_CFG.locale || "en";
+  try {
+    const savedLoc = localStorage.getItem(LOCALE_KEY);
+    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
+  } catch (_) {}
+  const tr = (k, fb) => {
+    const dict = I18N_BUNDLES[curLocale] || SHELF_CFG.i18n || {};
+    return dict[k] || fb;
+  };
+  const applyStaticI18n = () => {
+    document.documentElement.lang = tr("lang", curLocale);
+    document.querySelectorAll("[data-i18n]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n"), "");
+      if (val) n.textContent = val;
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-title"), "");
+      if (val) n.title = val;
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
+      if (val) n.placeholder = val;
+    });
+  };
   const META_PREFIX = SHELF_CFG.bridgeMetaPrefix || "ar";
   const WIN_PREFIX = SHELF_CFG.bridgeWindowPrefix || "AR";
   const CAT = window.__AGENTS_REPORTS_CATALOG__ || { bundles: [], sessions: [] };
@@ -79,7 +104,7 @@
     const ts = fmtDateTime(d.mtime_str || d.opened_at);
     return `<a class="shelf-card" href="${esc(href)}">
       <div class="shelf-card-top">
-        ${d.pinned ? `<span class="state-label reviewing">Pinned</span>` : `<span class="meta-chip">MD</span>`}
+        ${d.pinned ? `<span class="state-label reviewing">${esc(tr("pinned", "Pinned"))}</span>` : `<span class="meta-chip">MD</span>`}
         <span class="md-card-actions">
           <button type="button" class="md-icon-btn${d.pinned ? " is-pinned" : ""}" data-md-pin="${esc(d.path)}" data-pinned="${d.pinned ? "1" : "0"}" title="${d.pinned ? "Unpin file" : "Pin file"}">${d.pinned ? "★" : "☆"}</button>
           <button type="button" class="md-icon-btn" data-md-remove="${esc(d.path)}" title="Remove from recent list">×</button>
@@ -96,7 +121,7 @@
     const ts = fmtDateTime(d.mtime_str || d.opened_at);
     return `<a class="shelf-list-row" href="${esc(href)}">
       <div class="shelf-list-main">
-        <div class="shelf-list-head">${d.pinned ? `<span class="state-label reviewing">Pinned</span>` : `<span class="meta-chip">MD</span>`}<span class="shelf-list-title">${esc(d.title || d.filename)}</span></div>
+        <div class="shelf-list-head">${d.pinned ? `<span class="state-label reviewing">${esc(tr("pinned", "Pinned"))}</span>` : `<span class="meta-chip">MD</span>`}<span class="shelf-list-title">${esc(d.title || d.filename)}</span></div>
         <div class="shelf-list-desc">${esc(d.compact_path)}</div>
       </div>
       <div class="shelf-list-right">
@@ -149,7 +174,7 @@
   function statusBadgeHtml(b) {
     if (b.status === "sealed") return `<span class="state-label sealed">${esc(tr("status_sealed", "Sealed"))}</span>`;
     if (b.status === "voided") return `<span class="state-label voided">${esc(tr("status_voided", "Voided"))}</span>`;
-    return `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} ${esc(tr("open", "open"))}` : esc(tr("status_reviewing", "In Review"))}</span>`;
+    return `<span class="state-label reviewing">${b.open_comments ? `${b.open_comments} ${esc(tr("open_unit", "open"))}` : esc(tr("status_reviewing", "In Review"))}</span>`;
   }
 
   function cardHtml(b) {
@@ -202,20 +227,20 @@
     const voidN = all.filter((b) => b.status === "voided").length;
     const topPill = document.getElementById("top-review-pill");
     if (topPill) {
-      if (revN > 0) { topPill.textContent = `${revN} in review`; topPill.style.display = ""; }
+      if (revN > 0) { topPill.textContent = `${revN} ${tr("in_review_count", "in review")}`; topPill.style.display = ""; }
       else { topPill.style.display = "none"; }
     }
 
     const isAct = (t, v = "") => st.scope.type === t && st.scope.value === v;
 
     document.getElementById("nav-view-list").innerHTML = [
-      { t: "all", lbl: "All Active", n: revN },
-      { t: "reviewing", lbl: "In Review", n: revN },
-      { t: "sealed", lbl: "Sealed", n: sealN },
-      { t: "voided", lbl: "Voided", n: voidN }
+      { t: "all", lbl: tr("all_active", "All Active"), n: revN },
+      { t: "reviewing", lbl: tr("status_reviewing", "In Review"), n: revN },
+      { t: "sealed", lbl: tr("status_sealed", "Sealed"), n: sealN },
+      { t: "voided", lbl: tr("status_voided", "Voided"), n: voidN }
     ].map((x) => `
       <button type="button" class="nav-pill ${isAct(x.t) ? "is-active" : ""}" data-scope-type="${x.t}" data-scope-val="">
-        <span class="nav-pill-left"><span>${x.lbl}</span></span>
+        <span class="nav-pill-left"><span>${esc(x.lbl)}</span></span>
         <span class="nav-pill-cnt">${x.n}</span>
       </button>
     `).join("");
@@ -270,20 +295,20 @@
           <div class="bento-sess-name" title="${esc(d.title || d.filename)}">${esc(d.title || d.filename)}</div>
           <div class="bento-sess-sub">${esc(d.compact_path)}</div>
         </div>
-        <a class="btn-quiet" style="padding:4px 10px;text-decoration:none;" href="/md?path=${encodeURIComponent(d.path)}">Open</a>
+        <a class="btn-quiet" style="padding:4px 10px;text-decoration:none;" href="/md?path=${encodeURIComponent(d.path)}">${esc(tr("open_btn", "Open"))}</a>
       </div>`).join("");
       document.getElementById("shelf-bento-right").innerHTML = `
         <div class="bento-kpi-row">
-          <div class="bento-card"><span class="bento-lbl">Recent Files</span><span class="bento-big is-accent">${docs.length}</span></div>
-          <div class="bento-card"><span class="bento-lbl">Pinned</span><span class="bento-big">${pinned.length}</span></div>
+          <div class="bento-card"><span class="bento-lbl">${esc(tr("recent_files", "Recent Files"))}</span><span class="bento-big is-accent">${docs.length}</span></div>
+          <div class="bento-card"><span class="bento-lbl">${esc(tr("pinned", "Pinned"))}</span><span class="bento-big">${pinned.length}</span></div>
         </div>
         <div class="bento-card">
-          <span class="bento-lbl" style="color:var(--ink-heading);">Pinned Shortcuts</span>
-          <div>${pinHtml || `<p class="comment-meta">Star any Markdown card to pin it here.</p>`}</div>
+          <span class="bento-lbl" style="color:var(--ink-heading);">${esc(tr("pinned_shortcuts", "Pinned Shortcuts"))}</span>
+          <div>${pinHtml || `<p class="comment-meta">${esc(tr("no_pinned_md", "Star any Markdown card to pin it here."))}</p>`}</div>
         </div>
         <div class="bento-card">
-          <span class="bento-lbl" style="color:var(--ink-heading);">Shortcuts</span>
-          <div class="decision-note"><p>Press <kbd>E</kbd> inside any document to edit in place, <kbd>Cmd+S</kbd> to save atomically with conflict detection, or promote it into a versioned report.</p></div>
+          <span class="bento-lbl" style="color:var(--ink-heading);">${esc(tr("shortcuts_lbl", "Shortcuts"))}</span>
+          <div class="decision-note"><p>${esc(tr("md_shortcuts_hint", "Press E inside any document to edit in place, Cmd+S to save atomically with conflict detection, or promote it into a versioned report."))}</p></div>
         </div>
       `;
       return;
@@ -300,7 +325,7 @@
     const nonVoid = statPool.filter((b) => b.status !== "voided");
     const pct = nonVoid.length ? Math.round((sealN / nonVoid.length) * 100) : 100;
     const scopeTag = (sc.type === "project" || sc.type === "agent") ? ` · ${scopeLabel()}` : "";
-    const sessHeading = sc.type === "sealed" ? "Sealed Sessions" : (sc.type === "voided" ? "Voided Sessions" : `Active Sessions${scopeTag}`);
+    const sessHeading = sc.type === "sealed" ? tr("sealed_sessions", "Sealed Sessions") : (sc.type === "voided" ? tr("voided_sessions", "Voided Sessions") : `${tr("active_sessions", "Active Sessions")}${scopeTag}`);
 
     const sessMap = new Map();
     for (const b of pool) {
@@ -324,9 +349,9 @@
     const sessHtml = sessions.map((s) => `<div class="bento-sess-row">
       <div style="min-width:0;">
         <div class="bento-sess-name" title="${esc(s.session_title)}">${esc(s.session_title)}</div>
-        <div class="bento-sess-sub">#${esc(s.session_short)} · ${esc(shortWs(s.workspace_path))}${s.bundle_count > 1 ? ` · ${s.bundle_count} reports` : ""}</div>
+        <div class="bento-sess-sub">#${esc(s.session_short)} · ${esc(shortWs(s.workspace_path))}${s.bundle_count > 1 ? ` · ${s.bundle_count} ${esc(tr("reports_unit", "reports"))}` : ""}</div>
       </div>
-      ${s.resume_cmd ? `<button type="button" class="btn-quiet" style="padding:4px 10px;" data-copy-cmd="${esc(s.resume_cmd)}">Copy</button>` : ""}
+      ${s.resume_cmd ? `<button type="button" class="btn-quiet" style="padding:4px 10px;" data-copy-cmd="${esc(s.resume_cmd)}">${esc(tr("copy", "Copy"))}</button>` : ""}
     </div>`).join("");
 
     const projStats = new Map();
@@ -336,7 +361,7 @@
       projStats.set(b.project, cur);
     }
     const barRows = [
-      `<div class="viz-bar-row"><span class="viz-bar-label">${scopeTag ? `${esc(scopeLabel())} (${nonVoid.length})` : `Active &amp; Sealed (${nonVoid.length})`}</span><div class="viz-bar-track"><div class="viz-bar-fill" style="width:${pct}%;"></div></div><span class="viz-bar-val">${pct}%</span></div>`,
+      `<div class="viz-bar-row"><span class="viz-bar-label">${scopeTag ? `${esc(scopeLabel())} (${nonVoid.length})` : `${esc(tr("active_and_sealed", "Active & Sealed"))} (${nonVoid.length})`}</span><div class="viz-bar-track"><div class="viz-bar-fill" style="width:${pct}%;"></div></div><span class="viz-bar-val">${pct}%</span></div>`,
       ...(projStats.size > 1 ? Array.from(projStats.entries()).slice(0, 3).map(([p, c]) => {
         const pp = Math.round((c.sealed / c.total) * 100);
         return `<div class="viz-bar-row"><span class="viz-bar-label">${esc(p)}</span><div class="viz-bar-track"><div class="viz-bar-fill neutral" style="width:${pp}%;"></div></div><span class="viz-bar-val">${pp}%</span></div>`;
@@ -345,15 +370,15 @@
 
     document.getElementById("shelf-bento-right").innerHTML = `
       <div class="bento-kpi-row">
-        <div class="bento-card"><span class="bento-lbl">In Review${esc(scopeTag)}</span><span class="bento-big ${revN ? "is-accent" : ""}">${revN}</span></div>
-        <div class="bento-card"><span class="bento-lbl">Sealed${esc(scopeTag)}</span><span class="bento-big">${sealN}</span></div>
+        <div class="bento-card"><span class="bento-lbl">${esc(tr("status_reviewing", "In Review"))}${esc(scopeTag)}</span><span class="bento-big ${revN ? "is-accent" : ""}">${revN}</span></div>
+        <div class="bento-card"><span class="bento-lbl">${esc(tr("status_sealed", "Sealed"))}${esc(scopeTag)}</span><span class="bento-big">${sealN}</span></div>
       </div>
       <div class="bento-card">
         <span class="bento-lbl" style="color:var(--ink-heading);">${esc(sessHeading)}</span>
-        <div>${sessHtml || `<p class="comment-meta">No active sessions in this view.</p>`}</div>
+        <div>${sessHtml || `<p class="comment-meta">${esc(tr("no_active_sessions", "No active sessions in this view."))}</p>`}</div>
       </div>
       <div class="bento-card">
-        <span class="bento-lbl" style="color:var(--ink-heading);">Sign-Off Progress${esc(scopeTag)}</span>
+        <span class="bento-lbl" style="color:var(--ink-heading);">${esc(tr("signoff_progress", "Sign-Off Progress"))}${esc(scopeTag)}</span>
         <div class="viz-bars-list">${barRows}</div>
       </div>
     `;
@@ -366,10 +391,10 @@
       document.getElementById("shelf-hero-slot").innerHTML = "";
       const docs = filteredMdDocs();
       document.getElementById("shelf-scope-slot").innerHTML = `<div class="scope-bar">
-        <div class="scope-title"><span>Markdown Viewer</span><span class="meta-chip">${docs.length}</span></div>
+        <div class="scope-title"><span>${esc(tr("md_viewer_title", "Markdown Viewer"))}</span><span class="meta-chip">${docs.length}</span></div>
         <form class="md-quick-open-form" id="md-quick-open-form">
-          <input type="text" class="md-quick-open-input" id="md-quick-open-input" placeholder="Paste an allowlisted .md path and press Enter..." aria-label="Local Markdown file path">
-          <button type="submit" class="btn-quiet">Open</button>
+          <input type="text" class="md-quick-open-input" id="md-quick-open-input" placeholder="${esc(tr("md_quick_open_ph", "Paste an allowlisted .md path and press Enter..."))}" aria-label="Local Markdown file path">
+          <button type="submit" class="btn-quiet">${esc(tr("open_btn", "Open"))}</button>
         </form>
       </div>`;
       const qForm = document.getElementById("md-quick-open-form");
@@ -384,7 +409,7 @@
       }
       const slot = document.getElementById("shelf-board-slot");
       if (!docs.length) {
-        slot.innerHTML = `<div class="bento-card"><p class="decision-note">No recent Markdown files yet. Paste an allowlisted local .md path above to inspect and edit it here.</p></div>`;
+        slot.innerHTML = `<div class="bento-card"><p class="decision-note">${esc(tr("no_recent_md", "No recent Markdown files yet."))}</p></div>`;
         return;
       }
       slot.innerHTML = renderMdItemsHtml(docs);
@@ -423,11 +448,11 @@
       const s = sessOf(topRev);
       heroSlot.innerHTML = `<section class="hero-card">
         <div style="min-width:0;">
-          <div class="hero-kicker">Ready for Review · v${topRev.latest}${topRev.open_comments ? ` · ${topRev.open_comments} open` : ""}</div>
+          <div class="hero-kicker">${esc(tr("ready_for_review", "Ready for Review"))} · v${topRev.latest}${topRev.open_comments ? ` · ${topRev.open_comments} ${esc(tr("open_unit", "open"))}` : ""}</div>
           <div class="hero-title">${esc(topRev.title)}</div>
-          <div class="hero-sub">Session #${esc(s.session_short)} · ${esc(topRev.project)} · ${esc(fmtDateTime(topRev.updated_at || topRev.date))}</div>
+          <div class="hero-sub">#${esc(s.session_short)} · ${esc(topRev.project)} · ${esc(fmtDateTime(topRev.updated_at || topRev.date))}</div>
         </div>
-        <a class="btn-primary" href="${esc(topRev.view_href)}">Open Review →</a>
+        <a class="btn-primary" href="${esc(topRev.view_href)}">${esc(tr("open_review", "Open Review"))} →</a>
       </section>`;
     } else {
       heroSlot.innerHTML = "";
@@ -440,16 +465,16 @@
       if (!st.q.trim() && st.scope.type !== "sealed" && st.scope.type !== "voided" && (totalSealed > 0 || totalVoided > 0)) {
         slot.innerHTML = `<div class="bento-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
           <div>
-            <div class="hero-title" style="font-size:1rem;">All active reviews are clear</div>
-            <p class="decision-note">Sealed and voided reports are isolated in their sidebar views (${totalSealed} sealed${totalVoided ? ` · ${totalVoided} voided` : ""}).</p>
+            <div class="hero-title" style="font-size:1rem;">${esc(tr("all_reviews_clear", "All active reviews are clear"))}</div>
+            <p class="decision-note">${esc(tr("isolated_hint", "Sealed and voided reports are isolated in their sidebar views"))} (${totalSealed} ${esc(tr("status_sealed", "Sealed"))}${totalVoided ? ` · ${totalVoided} ${esc(tr("status_voided", "Voided"))}` : ""}).</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            ${totalSealed > 0 ? `<button type="button" class="btn-quiet" data-jump-sealed="1">View Sealed (${totalSealed})</button>` : ""}
-            ${totalVoided > 0 ? `<button type="button" class="btn-quiet" data-jump-voided="1">View Voided (${totalVoided})</button>` : ""}
+            ${totalSealed > 0 ? `<button type="button" class="btn-quiet" data-jump-sealed="1">${esc(tr("view_sealed", "View Sealed"))} (${totalSealed})</button>` : ""}
+            ${totalVoided > 0 ? `<button type="button" class="btn-quiet" data-jump-voided="1">${esc(tr("view_voided", "View Voided"))} (${totalVoided})</button>` : ""}
           </div>
         </div>`;
       } else {
-        slot.innerHTML = `<div class="bento-card"><p class="decision-note">No matching reports found.</p></div>`;
+        slot.innerHTML = `<div class="bento-card"><p class="decision-note">${esc(tr("no_matching_reports", "No matching reports found."))}</p></div>`;
       }
       return;
     }
@@ -467,9 +492,9 @@
         <div class="shelf-group-head">
           <div>
             <div class="shelf-group-title"><span class="meta-chip">#${esc(g.s.session_short)}</span><span>${esc(g.s.session_title || "Untitled session")}</span></div>
-            <div class="shelf-group-sub">${esc(shortWs(g.ws))} · ${g.arr.length} reports</div>
+            <div class="shelf-group-sub">${esc(shortWs(g.ws))} · ${g.arr.length} ${esc(tr("reports_unit", "reports"))}</div>
           </div>
-          ${g.s.resume_cmd ? `<button type="button" class="btn-quiet" data-copy-cmd="${esc(g.s.resume_cmd)}">Copy Cmd</button>` : ""}
+          ${g.s.resume_cmd ? `<button type="button" class="btn-quiet" data-copy-cmd="${esc(g.s.resume_cmd)}">${esc(tr("copy_cmd", "Copy Cmd"))}</button>` : ""}
         </div>
         ${renderItemsHtml(g.arr)}
       </section>`).join("");
@@ -603,8 +628,25 @@
     else { try { localStorage.setItem(TKEY, next); } catch (_) {} metaScheme.content = next; }
     syncThemeTitle();
   });
+  const langBtn = document.getElementById("btn-lang-toggle");
+  const setLocale = (loc, persist) => {
+    if (!I18N_BUNDLES[loc]) return;
+    curLocale = loc;
+    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
+    applyStaticI18n();
+    syncThemeTitle();
+    renderAll();
+  };
+  if (langBtn) {
+    langBtn.addEventListener("click", () => {
+      const idx = LOCALE_ORDER.indexOf(curLocale);
+      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
+    });
+  }
+
   window.addEventListener("storage", (ev) => {
     if (ev.key === OPENED_KEY) { openedVersions = readOpenedMap(); renderBoard(); return; }
+    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); return; }
     if (ev.key !== TKEY) return;
     metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
     syncThemeTitle();
@@ -657,6 +699,7 @@
     }
   }
 
+  applyStaticI18n();
   renderAll();
   if (HAS_MD_BRIDGE) refreshRecentMdDocs();
   initShelfSseBus();

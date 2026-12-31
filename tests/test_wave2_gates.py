@@ -751,3 +751,67 @@ def test_playwright_golden_paths_5_6_and_standalone_file(tmp_path: Path) -> None
         finally:
             context.close()
             browser.close()
+
+
+def test_trilingual_i18n_key_parity_and_normalize() -> None:
+    """Verify en / zh-Hant / zh-Hans dictionaries have 100% identical keys and clean locale normalization."""
+    from agents_reports import i18n
+
+    assert set(i18n.EN_STRINGS.keys()) == set(i18n.ZH_HANT_STRINGS.keys())
+    assert set(i18n.EN_STRINGS.keys()) == set(i18n.ZH_HANS_STRINGS.keys())
+    assert i18n.normalize_locale("zh-CN") == "zh-Hans"
+    assert i18n.normalize_locale("zh_hans") == "zh-Hans"
+    assert i18n.normalize_locale("zh-TW") == "zh-Hant"
+    assert i18n.normalize_locale("zh") == "zh-Hant"
+    assert i18n.normalize_locale("en-US") == "en"
+    bundles = i18n.get_all_bundles()
+    assert set(bundles.keys()) == {"en", "zh-Hant", "zh-Hans"}
+    assert bundles["zh-Hant"]["tab_session"] == "依會話"
+    assert bundles["zh-Hans"]["tab_session"] == "按会话"
+    assert bundles["en"]["tab_session"] == "By Session"
+
+
+@pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="playwright not installed in active interpreter")
+def test_playwright_trilingual_live_switch_shelf_and_view(tmp_path: Path) -> None:
+    """Verify #btn-lang-toggle cycles zh-Hant -> zh-Hans -> en live on shelf & view.html with 0 errors and localStorage sync."""
+    paths = compiler.get_paths(reports_dir=str(tmp_path / "reports"), cache_dir=str(tmp_path / "cache"))
+    v1_md = tmp_path / "reports" / "demo" / "2027-01-01_i18n-live" / "v1" / "report.md"
+    v1_md.parent.mkdir(parents=True)
+    v1_md.write_text(
+        "---\nschema: agents-reports/report/v1\ntitle: Trilingual Live Test\nstatus: reviewing\ntldr:\n  - \"Check 3-language live toggle\"\n---\n\n## Intro\nHello trilingual world.\n",
+        encoding="utf-8",
+    )
+    rc, _ = compiler.cmd_publish(
+        md_file=str(v1_md), paths=paths, project="demo", slug="i18n-live", date_str="2027-01-01", no_ingest=True, locale="zh-Hant"
+    )
+    assert rc == 0
+    idx_text = (tmp_path / "reports" / "index.html").read_text(encoding="utf-8")
+    assert "fetch(" not in idx_text
+
+    with sync_playwright() as p:
+        browser = _launch_browser(p)
+        ctx = browser.new_context()
+        try:
+            pg = ctx.new_page()
+            errs: List[str] = []
+            pg.on("pageerror", lambda e: errs.append(str(e)))
+            pg.goto((tmp_path / "reports" / "index.html").resolve().as_uri(), wait_until="domcontentloaded")
+            assert pg.locator("#btn-lang-toggle").text_content() == "繁"
+            assert pg.locator("button[data-tab='session']").text_content() == "依會話"
+            # Switch 繁 -> 简
+            pg.locator("#btn-lang-toggle").click()
+            assert pg.locator("#btn-lang-toggle").text_content() == "简"
+            assert pg.locator("button[data-tab='session']").text_content() == "按会话"
+            assert pg.evaluate("() => localStorage.getItem('ar-locale')") == "zh-Hans"
+            # Navigate to view.html -> inherits zh-Hans automatically from localStorage!
+            pg.goto((tmp_path / "reports" / "demo" / "2027-01-01_i18n-live" / "view.html").resolve().as_uri(), wait_until="domcontentloaded")
+            assert pg.locator("#btn-lang-toggle").text_content() == "简"
+            assert pg.locator("label[for='lt-toc']").text_content() == "大纲"
+            # Switch 简 -> EN
+            pg.locator("#btn-lang-toggle").click()
+            assert pg.locator("#btn-lang-toggle").text_content() == "EN"
+            assert pg.locator("label[for='lt-toc']").text_content() == "Outline"
+            assert errs == []
+        finally:
+            ctx.close()
+            browser.close()

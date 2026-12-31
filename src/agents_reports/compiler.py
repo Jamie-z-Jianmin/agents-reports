@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from agents_reports.diff_engine import diff_blocks_ir, extract_blocks_ir
 from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks
-from agents_reports.i18n import get_strings, normalize_locale
+from agents_reports.i18n import get_all_bundles, get_strings, normalize_locale
 from agents_reports.markdown_engine import compile_markdown, slugify
 
 try:
@@ -1405,6 +1405,7 @@ def render_bundle_view_html(
         "demo_mode": bool(demo_mode),
         "locale": eff_locale,
         "i18n": tr,
+        "i18n_bundles": get_all_bundles(),
         "bridge_token_header": token_header,
         "bridge_meta_prefix": meta_prefix,
         "inspect_cmd_base": inspect_base,
@@ -1464,44 +1465,45 @@ def render_bundle_view_html(
   <div class="workbench-3" id="workbench-root">
     <aside class="pane-tree" id="pane-tree" aria-label="Outline and sessions">
       <div class="l-head">
-        <a class="l-back-link" href="../../index.html" title="{html_lib.escape(tr["back_to_shelf"])}">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
-        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" title="{html_lib.escape(tr["collapse_sidebar"])}" aria-label="{html_lib.escape(tr["collapse_sidebar"])}" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+        <a class="l-back-link" href="../../index.html" data-i18n-title="back_to_shelf" title="{html_lib.escape(tr["back_to_shelf"])}">{BRAND_LOGO_SVG_SM_HTML}<span>Agents Reports</span></a>
+        <button type="button" class="icon-btn" id="btn-toggle-tree-desktop" data-i18n-title="collapse_sidebar" title="{html_lib.escape(tr["collapse_sidebar"])}" aria-label="{html_lib.escape(tr["collapse_sidebar"])}" aria-expanded="true" aria-controls="pane-tree">{SIDEBAR_TOGGLE_SVG_HTML}</button>
       </div>
       <div class="l-tab-bar">
         <div class="segmented full-width" role="radiogroup" id="left-tab-control" aria-label="Sidebar view">
-          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">{html_lib.escape(tr["outline"])}</label>
+          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc" data-i18n="outline">{html_lib.escape(tr["outline"])}</label>
           <input type="radio" name="leftTab" id="lt-sessions" value="sessions"><label for="lt-sessions" id="lbl-sessions-tab">{html_lib.escape(tr["sessions"])}</label>
         </div>
       </div>
       <div class="toc-scroll" id="left-toc-panel" role="navigation" aria-label="Report outline"></div>
       <div class="toc-scroll" id="left-sessions-panel" style="display:none;gap:8px;">
-        <input type="search" class="search-input" id="shelf-search" placeholder="{html_lib.escape(tr["filter_sessions_ph"])}">
+        <input type="search" class="search-input" id="shelf-search" data-i18n-placeholder="filter_sessions_ph" placeholder="{html_lib.escape(tr["filter_sessions_ph"])}">
         <div id="project-tree"></div>
       </div>
       <div class="l-foot" aria-label="Reading preferences">
-        <button type="button" class="l-tool-btn" id="btn-font-dec" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
-        <button type="button" class="l-tool-btn" id="btn-font-inc" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-mark-mode" title="{html_lib.escape(tr["mark_title"])}" aria-pressed="false">{html_lib.escape(tr["mark"])}</button>
-        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
-        <button type="button" class="l-tool-btn" id="btn-open-inspector" title="{html_lib.escape(tr["md_btn_title"])}">MD</button>
+        <button type="button" class="l-tool-btn" id="btn-font-dec" data-i18n-title="font_dec_title" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
+        <button type="button" class="l-tool-btn" id="btn-font-inc" data-i18n-title="font_inc_title" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-width" data-i18n="wide" data-i18n-title="wide_title" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-mark-mode" data-i18n="mark" data-i18n-title="mark_title" title="{html_lib.escape(tr["mark_title"])}" aria-pressed="false">{html_lib.escape(tr["mark"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-lang-toggle" data-i18n="lang_short" data-i18n-title="lang_toggle_title" title="{html_lib.escape(tr["lang_toggle_title"])}">{html_lib.escape(tr["lang_short"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-theme-toggle" data-i18n-title="theme_title" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
+        <button type="button" class="l-tool-btn" id="btn-open-inspector" data-i18n-title="md_btn_title" title="{html_lib.escape(tr["md_btn_title"])}">MD</button>
       </div>
     </aside>
 
     <div class="pane-center">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["outline"])}</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree" data-i18n="outline">{html_lib.escape(tr["outline"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" data-i18n-title="expand_sidebar" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <nav class="breadcrumb" aria-label="Current report" id="topbar-breadcrumb"></nav>
         </div>
         <div class="topbar-right">
           <div class="segmented" role="radiogroup" aria-label="Version view mode" id="view-mode-control">
-            <input type="radio" name="viewMode" id="vm-latest" value="latest" checked><label for="vm-latest">{html_lib.escape(tr["latest"])}</label>
-            <input type="radio" name="viewMode" id="vm-prev" value="prev"><label for="vm-prev">{html_lib.escape(tr["prev"])}</label>
-            <input type="radio" name="viewMode" id="vm-diff" value="diff"><label for="vm-diff" title="{html_lib.escape(tr["diff_title"])}">{html_lib.escape(tr["diff"])}</label>
+            <input type="radio" name="viewMode" id="vm-latest" value="latest" checked><label for="vm-latest" data-i18n="latest">{html_lib.escape(tr["latest"])}</label>
+            <input type="radio" name="viewMode" id="vm-prev" value="prev"><label for="vm-prev" data-i18n="prev">{html_lib.escape(tr["prev"])}</label>
+            <input type="radio" name="viewMode" id="vm-diff" value="diff"><label for="vm-diff" data-i18n="diff" data-i18n-title="diff_title" title="{html_lib.escape(tr["diff_title"])}">{html_lib.escape(tr["diff"])}</label>
           </div>
-          <button type="button" class="btn-quiet" id="btn-toggle-rail" title="{html_lib.escape(tr["toggle_rail_title"])}" aria-expanded="false" aria-controls="pane-rail">{html_lib.escape(tr["review"])}</button>
+          <button type="button" class="btn-quiet" id="btn-toggle-rail" data-i18n-title="toggle_rail_title" title="{html_lib.escape(tr["toggle_rail_title"])}" aria-expanded="false" aria-controls="pane-rail">{html_lib.escape(tr["review"])}</button>
         </div>
       </header>
 
@@ -1513,14 +1515,14 @@ def render_bundle_view_html(
     <div class="rail-backdrop" id="rail-backdrop" aria-hidden="true"></div>
     <aside class="pane-rail" id="pane-rail" aria-label="Review and decisions" aria-hidden="true">
       <div class="rail-header">
-        <h2 id="rail-heading"><span>{html_lib.escape(tr["review_heading"])}</span><span class="rail-count-pill" id="rail-count-pill"></span></h2>
+        <h2 id="rail-heading"><span data-i18n="review_heading">{html_lib.escape(tr["review_heading"])}</span><span class="rail-count-pill" id="rail-count-pill"></span></h2>
         <div class="rail-head-actions">
           <div class="segmented" role="radiogroup" aria-label="Comment filter">
-            <input type="radio" name="commentFilter" id="cf-open" value="open" checked><label for="cf-open">{html_lib.escape(tr["open"])}</label>
-            <input type="radio" name="commentFilter" id="cf-all" value="all"><label for="cf-all">{html_lib.escape(tr["all"])}</label>
+            <input type="radio" name="commentFilter" id="cf-open" value="open" checked><label for="cf-open" data-i18n="open">{html_lib.escape(tr["open"])}</label>
+            <input type="radio" name="commentFilter" id="cf-all" value="all"><label for="cf-all" data-i18n="all">{html_lib.escape(tr["all"])}</label>
           </div>
-          <button type="button" class="icon-btn" id="btn-pin-rail" title="{html_lib.escape(tr["pin_rail_title"])}" aria-label="{html_lib.escape(tr["pin_rail_title"])}" aria-pressed="false">{PIN_SVG_HTML}</button>
-          <button type="button" class="icon-btn" id="btn-close-rail" title="{html_lib.escape(tr["close_rail_title"])}" aria-label="{html_lib.escape(tr["close_rail_title"])}">{CLOSE_SVG_HTML}</button>
+          <button type="button" class="icon-btn" id="btn-pin-rail" data-i18n-title="pin_rail_title" title="{html_lib.escape(tr["pin_rail_title"])}" aria-label="{html_lib.escape(tr["pin_rail_title"])}" aria-pressed="false">{PIN_SVG_HTML}</button>
+          <button type="button" class="icon-btn" id="btn-close-rail" data-i18n-title="close_rail_title" title="{html_lib.escape(tr["close_rail_title"])}" aria-label="{html_lib.escape(tr["close_rail_title"])}">{CLOSE_SVG_HTML}</button>
         </div>
       </div>
 
@@ -1544,31 +1546,31 @@ def render_bundle_view_html(
         </div>
         <div class="composer-quote-box" id="composer-quote-box">
           <span class="composer-quote-txt" id="composer-quote-txt"></span>
-          <button type="button" class="btn-link" id="btn-clear-quote">{html_lib.escape(tr["clear"])}</button>
+          <button type="button" class="btn-link" id="btn-clear-quote" data-i18n="clear">{html_lib.escape(tr["clear"])}</button>
         </div>
         <div class="composer-att-strip" id="composer-att-strip" aria-label="Pending screenshot attachments"></div>
         <input type="file" id="composer-att-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
-        <textarea id="composer-text" placeholder="{html_lib.escape(tr["composer_ph"])}" aria-label="Comment text"></textarea>
+        <textarea id="composer-text" data-i18n-placeholder="composer_ph" placeholder="{html_lib.escape(tr["composer_ph"])}" aria-label="Comment text"></textarea>
         <div class="composer-submit-row">
           <div class="composer-tools">
-            <button type="button" class="composer-tool-btn" id="btn-att-capture" style="display:none;" title="{html_lib.escape(tr["capture_title"])}">{CAMERA_SVG_HTML}<span>{html_lib.escape(tr["capture"])}</span></button>
-            <button type="button" class="composer-tool-btn" id="btn-att-pick" style="display:none;" title="{html_lib.escape(tr["image_title"])}">{IMAGE_SVG_HTML}<span>{html_lib.escape(tr["image"])}</span></button>
-            <span id="draft-status-label" class="comment-meta">{html_lib.escape(tr["auto_saved_local"])}</span>
+            <button type="button" class="composer-tool-btn" id="btn-att-capture" style="display:none;" data-i18n-title="capture_title" title="{html_lib.escape(tr["capture_title"])}">{CAMERA_SVG_HTML}<span data-i18n="capture">{html_lib.escape(tr["capture"])}</span></button>
+            <button type="button" class="composer-tool-btn" id="btn-att-pick" style="display:none;" data-i18n-title="image_title" title="{html_lib.escape(tr["image_title"])}">{IMAGE_SVG_HTML}<span data-i18n="image">{html_lib.escape(tr["image"])}</span></button>
+            <span id="draft-status-label" class="comment-meta" data-i18n="auto_saved_local">{html_lib.escape(tr["auto_saved_local"])}</span>
           </div>
-          <button type="submit" class="btn-quiet">{html_lib.escape(tr["add_note"])}</button>
+          <button type="submit" class="btn-quiet" data-i18n="add_note">{html_lib.escape(tr["add_note"])}</button>
         </div>
         <div class="rail-status-row">
-          <span class="rail-status-lbl">{html_lib.escape(tr["report_status"])}</span>
+          <span class="rail-status-lbl" data-i18n="report_status">{html_lib.escape(tr["report_status"])}</span>
           <div class="segmented" role="radiogroup" id="report-status-control" aria-label="Report status">
-            <input type="radio" name="reportStatus" id="rs-reviewing" value="reviewing"><label for="rs-reviewing">{html_lib.escape(tr["status_reviewing"])}</label>
-            <input type="radio" name="reportStatus" id="rs-sealed" value="sealed"><label for="rs-sealed">{html_lib.escape(tr["status_sealed"])}</label>
-            <input type="radio" name="reportStatus" id="rs-voided" value="voided"><label for="rs-voided">{html_lib.escape(tr["status_voided"])}</label>
+            <input type="radio" name="reportStatus" id="rs-reviewing" value="reviewing"><label for="rs-reviewing" data-i18n="status_reviewing">{html_lib.escape(tr["status_reviewing"])}</label>
+            <input type="radio" name="reportStatus" id="rs-sealed" value="sealed"><label for="rs-sealed" data-i18n="status_sealed">{html_lib.escape(tr["status_sealed"])}</label>
+            <input type="radio" name="reportStatus" id="rs-voided" value="voided"><label for="rs-voided" data-i18n="status_voided">{html_lib.escape(tr["status_voided"])}</label>
           </div>
         </div>
         <div class="rail-actions-bar">
-          <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;">{html_lib.escape(tr["load_new"])}</button>
-          <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;">{html_lib.escape(tr["save_only"])}</button>
-          <button type="button" class="btn-primary" id="btn-capsule-save-copy">{html_lib.escape(tr["export_patch_copy"])}</button>
+          <button type="button" class="btn-quiet" id="btn-capsule-reload" style="display:none;" data-i18n="load_new">{html_lib.escape(tr["load_new"])}</button>
+          <button type="button" class="btn-quiet" id="btn-capsule-save-only" style="display:none;" data-i18n="save_only">{html_lib.escape(tr["save_only"])}</button>
+          <button type="button" class="btn-primary" id="btn-capsule-save-copy" data-i18n="export_patch_copy">{html_lib.escape(tr["export_patch_copy"])}</button>
         </div>
       </form>
       <div class="kbd-hint-bar">
@@ -1581,14 +1583,14 @@ def render_bundle_view_html(
   <dialog id="inspector-dialog" closedby="any" aria-labelledby="inspector-title">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="inspector-title">{html_lib.escape(tr["inspector_title"])}</h2>
-        <button type="button" class="btn-quiet" id="btn-close-inspector">{html_lib.escape(tr["close"])}</button>
+        <h2 id="inspector-title" data-i18n="inspector_title">{html_lib.escape(tr["inspector_title"])}</h2>
+        <button type="button" class="btn-quiet" id="btn-close-inspector" data-i18n="close">{html_lib.escape(tr["close"])}</button>
       </div>
       <div class="dialog-body">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
           <div class="segmented" role="radiogroup" id="payload-tab-control">
-            <input type="radio" name="payloadTab" id="pt-short" value="short" checked><label for="pt-short">{html_lib.escape(tr["inspect_cli"])}</label>
-            <input type="radio" name="payloadTab" id="pt-patch" value="patch"><label for="pt-patch">{html_lib.escape(tr["patch_json"])}</label>
+            <input type="radio" name="payloadTab" id="pt-short" value="short" checked><label for="pt-short" data-i18n="inspect_cli">{html_lib.escape(tr["inspect_cli"])}</label>
+            <input type="radio" name="payloadTab" id="pt-patch" value="patch"><label for="pt-patch" data-i18n="patch_json">{html_lib.escape(tr["patch_json"])}</label>
             <input type="radio" name="payloadTab" id="pt-md" value="md"><label for="pt-md">report.md</label>
           </div>
           <span class="comment-meta" id="dialog-byte-stat">0 B</span>
@@ -1599,8 +1601,8 @@ def render_bundle_view_html(
       <div class="dialog-foot">
         <span class="comment-meta" id="guard-status-line"></span>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn-quiet" id="btn-reset-draft">{html_lib.escape(tr["reset_draft"])}</button>
-          <button type="button" class="btn-primary" id="btn-copy-dialog">{html_lib.escape(tr["copy"])}</button>
+          <button type="button" class="btn-quiet" id="btn-reset-draft" data-i18n="reset_draft">{html_lib.escape(tr["reset_draft"])}</button>
+          <button type="button" class="btn-primary" id="btn-copy-dialog" data-i18n="copy">{html_lib.escape(tr["copy"])}</button>
         </div>
       </div>
     </div>
@@ -1609,35 +1611,35 @@ def render_bundle_view_html(
   <dialog id="lightbox-dialog" closedby="any" aria-labelledby="lightbox-title">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="lightbox-title">{html_lib.escape(tr["lightbox_title"])}</h2>
+        <h2 id="lightbox-title" data-i18n="lightbox_title">{html_lib.escape(tr["lightbox_title"])}</h2>
         <div style="display:flex;align-items:center;gap:8px;">
           <button type="button" class="btn-quiet" id="btn-lightbox-zoom" title="Cycle fit, 100%, and 150% zoom">{html_lib.escape(tr["zoom_fit"])}</button>
-          <button type="button" class="btn-quiet" id="btn-close-lightbox">{html_lib.escape(tr["close_esc"])}</button>
+          <button type="button" class="btn-quiet" id="btn-close-lightbox" data-i18n="close_esc">{html_lib.escape(tr["close_esc"])}</button>
         </div>
       </div>
       <div class="dialog-body">
         <div class="lb-tools-bar">
           <div class="lb-tool-group">
             <div class="segmented" role="radiogroup" id="lb-tool-control" aria-label="Image annotation tool">
-              <input type="radio" name="lbTool" id="lbt-pin" value="pin" checked><label for="lbt-pin">{html_lib.escape(tr["pin_tool"])}</label>
-              <input type="radio" name="lbTool" id="lbt-box" value="box"><label for="lbt-box">{html_lib.escape(tr["box_tool"])}</label>
-              <input type="radio" name="lbTool" id="lbt-pen" value="pen"><label for="lbt-pen">{html_lib.escape(tr["pen_tool"])}</label>
+              <input type="radio" name="lbTool" id="lbt-pin" value="pin" checked><label for="lbt-pin" data-i18n="pin_tool">{html_lib.escape(tr["pin_tool"])}</label>
+              <input type="radio" name="lbTool" id="lbt-box" value="box"><label for="lbt-box" data-i18n="box_tool">{html_lib.escape(tr["box_tool"])}</label>
+              <input type="radio" name="lbTool" id="lbt-pen" value="pen"><label for="lbt-pen" data-i18n="pen_tool">{html_lib.escape(tr["pen_tool"])}</label>
             </div>
-            <button type="button" class="btn-quiet" id="btn-lb-undo" title="Undo last markup">{html_lib.escape(tr["undo"])}</button>
-            <button type="button" class="btn-quiet" id="btn-lb-clear" title="Clear draft markup">{html_lib.escape(tr["clear"])}</button>
+            <button type="button" class="btn-quiet" id="btn-lb-undo" data-i18n="undo" title="Undo last markup">{html_lib.escape(tr["undo"])}</button>
+            <button type="button" class="btn-quiet" id="btn-lb-clear" data-i18n="clear" title="Clear draft markup">{html_lib.escape(tr["clear"])}</button>
           </div>
-          <span class="comment-meta" id="lightbox-pin-coord">{html_lib.escape(tr["lightbox_hint"])}</span>
+          <span class="comment-meta" id="lightbox-pin-coord" data-i18n="lightbox_hint">{html_lib.escape(tr["lightbox_hint"])}</span>
         </div>
         <div class="lightbox-stage" id="lightbox-stage"></div>
         <form class="lightbox-inline-form" id="lightbox-pin-form">
-          <input type="text" class="search-input" id="lightbox-pin-note" placeholder="{html_lib.escape(tr["lightbox_note_ph"])}">
+          <input type="text" class="search-input" id="lightbox-pin-note" data-i18n-placeholder="lightbox_note_ph" placeholder="{html_lib.escape(tr["lightbox_note_ph"])}">
           <div class="ui-select-wrap">
             <select class="ui-select" id="lightbox-pin-assignee" name="lightbox-pin-assignee">
               {agent_options_html}
             </select>
             {CHEVRON_SVG_HTML}
           </div>
-          <button type="submit" class="btn-primary">{html_lib.escape(tr["add_pin_note"])}</button>
+          <button type="submit" class="btn-primary" data-i18n="add_pin_note">{html_lib.escape(tr["add_pin_note"])}</button>
         </form>
       </div>
     </div>
@@ -1770,12 +1772,12 @@ def render_standalone_md_html(
 
     back_href = "/reports/" if http_mode else "./index.html"
     pin_btn_html = (
-        f'<button type="button" class="btn-quiet" id="btn-toggle-pin" title="{html_lib.escape(tr["pin_file"])}" aria-pressed="false">{html_lib.escape(tr["pin_file"])}</button>'
+        f'<button type="button" class="btn-quiet" id="btn-toggle-pin" data-i18n-title="pin_file" title="{html_lib.escape(tr["pin_file"])}" aria-pressed="false">{html_lib.escape(tr["pin_file"])}</button>'
         if http_mode
         else ""
     )
     promote_btn_html = (
-        f'<button type="button" class="btn-quiet" id="btn-promote-report" title="{html_lib.escape(tr["promote_report"])}">{html_lib.escape(tr["promote_report"])}</button>'
+        f'<button type="button" class="btn-quiet" id="btn-promote-report" data-i18n="promote_report" data-i18n-title="promote_report" title="{html_lib.escape(tr["promote_report"])}">{html_lib.escape(tr["promote_report"])}</button>'
         if http_mode
         else ""
     )
@@ -1795,6 +1797,7 @@ def render_standalone_md_html(
         "isPinned": bool(is_pinned),
         "locale": eff_locale,
         "i18n": tr,
+        "i18n_bundles": get_all_bundles(),
         "bridgeTokenHeader": getattr(eff_hooks, "token_header", "X-AR-Token") or "X-AR-Token",
         "bridgeMetaPrefix": getattr(eff_hooks, "meta_prefix", "ar") or "ar",
     }
@@ -1829,29 +1832,30 @@ def render_standalone_md_html(
       </div>
       <div class="l-tab-bar">
         <div class="segmented full-width" role="radiogroup" id="left-tab-control" aria-label="Sidebar view">
-          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc">{html_lib.escape(tr["outline"])}</label>
+          <input type="radio" name="leftTab" id="lt-toc" value="toc" checked><label for="lt-toc" data-i18n="outline">{html_lib.escape(tr["outline"])}</label>
           {recent_tab_html}
         </div>
       </div>
       <div class="toc-scroll" id="left-toc-panel" role="navigation" aria-label="Document outline"></div>
       <div class="toc-scroll" id="left-recent-panel" style="display:none;gap:8px;">
-        <input type="search" class="search-input" id="md-recent-search" placeholder="{html_lib.escape(tr["filter_recent_ph"])}" aria-label="Filter recent files">
+        <input type="search" class="search-input" id="md-recent-search" data-i18n-placeholder="filter_recent_ph" placeholder="{html_lib.escape(tr["filter_recent_ph"])}" aria-label="Filter recent files">
         <div id="md-recent-list" style="display:flex;flex-direction:column;gap:2px;"></div>
       </div>
       <div class="l-foot" aria-label="Reading preferences">
-        <button type="button" class="l-tool-btn" id="btn-font-dec" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
-        <button type="button" class="l-tool-btn" id="btn-font-inc" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
-        <button type="button" class="l-tool-btn" id="btn-toggle-width" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
-        <button type="button" class="l-tool-btn" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
-        <button type="button" class="l-tool-btn" id="btn-copy-path" title="{html_lib.escape(tr["path_btn_title"])}">{html_lib.escape(tr["path_btn"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-font-dec" data-i18n-title="font_dec_title" title="{html_lib.escape(tr["font_dec_title"])}">A-</button>
+        <button type="button" class="l-tool-btn" id="btn-font-inc" data-i18n-title="font_inc_title" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
+        <button type="button" class="l-tool-btn" id="btn-toggle-width" data-i18n="wide" data-i18n-title="wide_title" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-lang-toggle" data-i18n="lang_short" data-i18n-title="lang_toggle_title" title="{html_lib.escape(tr["lang_toggle_title"])}">{html_lib.escape(tr["lang_short"])}</button>
+        <button type="button" class="l-tool-btn" id="btn-theme-toggle" data-i18n-title="theme_title" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
+        <button type="button" class="l-tool-btn" id="btn-copy-path" data-i18n="path_btn" data-i18n-title="path_btn_title" title="{html_lib.escape(tr["path_btn_title"])}">{html_lib.escape(tr["path_btn"])}</button>
       </div>
     </aside>
 
     <div class="pane-center">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["outline"])}</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree" data-i18n="outline">{html_lib.escape(tr["outline"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" data-i18n-title="expand_sidebar" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <nav class="breadcrumb" aria-label="Current file">
             <span>{html_lib.escape(compiled["parent_name"])}</span>
             <span aria-hidden="true">›</span>
@@ -1860,8 +1864,8 @@ def render_standalone_md_html(
         </div>
         <div class="topbar-right">
           <div class="segmented" role="radiogroup" aria-label="Preview or edit mode" id="md-mode-control">
-            <input type="radio" name="mdMode" id="mm-preview" value="preview" checked><label for="mm-preview">{html_lib.escape(tr["preview"])}</label>
-            <input type="radio" name="mdMode" id="mm-edit" value="edit"><label for="mm-edit">{html_lib.escape(tr["edit_e"])}</label>
+            <input type="radio" name="mdMode" id="mm-preview" value="preview" checked><label for="mm-preview" data-i18n="preview">{html_lib.escape(tr["preview"])}</label>
+            <input type="radio" name="mdMode" id="mm-edit" value="edit"><label for="mm-edit" data-i18n="edit_e">{html_lib.escape(tr["edit_e"])}</label>
           </div>
           {pin_btn_html}
           {promote_btn_html}
@@ -1881,18 +1885,18 @@ def render_standalone_md_html(
           <div class="md-editor-header">
             <div class="md-editor-header-left">
               <span class="md-editor-metrics" id="md-editor-metrics">{compiled["line_count"]} lines · {compiled["char_count"]} chars</span>
-              <span class="md-dirty-badge" id="md-dirty-badge">{html_lib.escape(tr["unsaved_changes"])}</span>
+              <span class="md-dirty-badge" id="md-dirty-badge" data-i18n="unsaved_changes">{html_lib.escape(tr["unsaved_changes"])}</span>
             </div>
             <div class="md-editor-header-right">
-              <button type="button" class="btn-quiet" id="md-editor-cancel">{html_lib.escape(tr["preview_esc"])}</button>
-              <button type="button" class="btn-primary" id="md-editor-save">{html_lib.escape(tr["save_preview"])}</button>
+              <button type="button" class="btn-quiet" id="md-editor-cancel" data-i18n="preview_esc">{html_lib.escape(tr["preview_esc"])}</button>
+              <button type="button" class="btn-primary" id="md-editor-save" data-i18n="save_preview">{html_lib.escape(tr["save_preview"])}</button>
             </div>
           </div>
           <div class="md-conflict-banner" id="md-conflict-banner" role="alert">
-            <span id="md-conflict-msg">{html_lib.escape(tr["conflict_msg"])}</span>
+            <span id="md-conflict-msg" data-i18n="conflict_msg">{html_lib.escape(tr["conflict_msg"])}</span>
             <div class="md-conflict-btns">
-              <button type="button" class="btn-quiet" id="md-conflict-reload">{html_lib.escape(tr["reload_disk"])}</button>
-              <button type="button" class="btn-quiet" id="md-conflict-force">{html_lib.escape(tr["force_overwrite"])}</button>
+              <button type="button" class="btn-quiet" id="md-conflict-reload" data-i18n="reload_disk">{html_lib.escape(tr["reload_disk"])}</button>
+              <button type="button" class="btn-quiet" id="md-conflict-force" data-i18n="force_overwrite">{html_lib.escape(tr["force_overwrite"])}</button>
             </div>
           </div>
           <textarea class="md-editor-textarea" id="md-editor-textarea" spellcheck="false" aria-label="Markdown source editor" placeholder="Loading Markdown source..."></textarea>
@@ -2029,6 +2033,7 @@ def _render_shelf_index_html(
     shelf_cfg = {
         "locale": tr["lang"],
         "i18n": tr,
+        "i18n_bundles": get_all_bundles(),
         "bridgeMetaPrefix": meta_prefix,
         "bridgeWindowPrefix": window_prefix,
     }
@@ -2057,19 +2062,19 @@ def _render_shelf_index_html(
       </div>
       <div class="shelf-rail-scroll">
         <div>
-          <div class="rail-sec-lbl">{html_lib.escape(tr["views_sec"])}</div>
+          <div class="rail-sec-lbl" data-i18n="views_sec">{html_lib.escape(tr["views_sec"])}</div>
           <div class="nav-list" id="nav-view-list"></div>
         </div>
         <div id="nav-docs-sec" style="display:none;">
-          <div class="rail-sec-lbl">{html_lib.escape(tr["docs_sec"])}</div>
+          <div class="rail-sec-lbl" data-i18n="docs_sec">{html_lib.escape(tr["docs_sec"])}</div>
           <div class="nav-list" id="nav-docs-list"></div>
         </div>
         <div id="nav-agent-sec">
-          <div class="rail-sec-lbl">{html_lib.escape(tr["agents_sec"])}</div>
+          <div class="rail-sec-lbl" data-i18n="agents_sec">{html_lib.escape(tr["agents_sec"])}</div>
           <div class="nav-list" id="nav-agent-list"></div>
         </div>
         <div>
-          <div class="rail-sec-lbl">{html_lib.escape(tr["projects_sec"])}</div>
+          <div class="rail-sec-lbl" data-i18n="projects_sec">{html_lib.escape(tr["projects_sec"])}</div>
           <div class="nav-list" id="nav-project-list"></div>
         </div>
       </div>
@@ -2078,16 +2083,17 @@ def _render_shelf_index_html(
     <div class="shelf-sheet">
       <header class="shelf-topbar">
         <div class="shelf-top-left">
-          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree">{html_lib.escape(tr["menu"])}</button>
-          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
+          <button type="button" class="btn-quiet mobile-nav-btn" id="btn-toggle-tree" data-i18n="menu">{html_lib.escape(tr["menu"])}</button>
+          <button type="button" class="icon-btn expand-tree-btn" id="btn-expand-tree" data-i18n-title="expand_sidebar" title="{html_lib.escape(tr["expand_sidebar"])}" aria-label="{html_lib.escape(tr["expand_sidebar"])}">{SIDEBAR_TOGGLE_SVG_HTML}</button>
           <div class="search-pill-wrap">
-            <input type="search" class="search-pill-input" id="shelf-search" placeholder="{html_lib.escape(tr["search_reports_ph"])}" aria-label="Search reports">
+            <input type="search" class="search-pill-input" id="shelf-search" data-i18n-placeholder="search_reports_ph" placeholder="{html_lib.escape(tr["search_reports_ph"])}" aria-label="Search reports">
             <span class="search-pill-kbd" aria-hidden="true">Cmd+K</span>
           </div>
         </div>
         <div class="shelf-top-right">
           <span class="state-label reviewing" id="top-review-pill" style="display:none;"></span>
-          <button type="button" class="theme-toggle" id="btn-theme-toggle" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
+          <button type="button" class="lang-toggle" id="btn-lang-toggle" data-i18n="lang_short" data-i18n-title="lang_toggle_title" title="{html_lib.escape(tr["lang_toggle_title"])}">{html_lib.escape(tr["lang_short"])}</button>
+          <button type="button" class="theme-toggle" id="btn-theme-toggle" data-i18n-title="theme_title" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
         </div>
       </header>
 
@@ -2098,9 +2104,9 @@ def _render_shelf_index_html(
             <div id="shelf-scope-slot"></div>
             <div class="shelf-tabs-bar">
               <div class="shelf-tabs" role="tablist" id="shelf-view-tabs">
-                <button type="button" class="shelf-tab is-active" data-tab="latest" role="tab" aria-selected="true">{html_lib.escape(tr["tab_latest"])}</button>
-                <button type="button" class="shelf-tab" data-tab="session" role="tab" aria-selected="false">{html_lib.escape(tr["tab_session"])}</button>
-                <button type="button" class="shelf-tab" data-tab="project" role="tab" aria-selected="false">{html_lib.escape(tr["tab_project"])}</button>
+                <button type="button" class="shelf-tab is-active" data-tab="latest" data-i18n="tab_latest" role="tab" aria-selected="true">{html_lib.escape(tr["tab_latest"])}</button>
+                <button type="button" class="shelf-tab" data-tab="session" data-i18n="tab_session" role="tab" aria-selected="false">{html_lib.escape(tr["tab_session"])}</button>
+                <button type="button" class="shelf-tab" data-tab="project" data-i18n="tab_project" role="tab" aria-selected="false">{html_lib.escape(tr["tab_project"])}</button>
               </div>
               <div class="layout-toggle" role="group" aria-label="Layout mode" id="shelf-layout-toggle">
                 <button type="button" class="layout-btn is-active" data-layout="grid" title="Card grid view" aria-label="Card grid view" aria-pressed="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="4.8" height="4.8" rx="1"/><rect x="9.2" y="2" width="4.8" height="4.8" rx="1"/><rect x="2" y="9.2" width="4.8" height="4.8" rx="1"/><rect x="9.2" y="9.2" width="4.8" height="4.8" rx="1"/></svg></button>

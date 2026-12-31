@@ -9,8 +9,33 @@
   };
   const BAKED = _readJsonScript("ar-baked-state", window.__BAKED_STATE__);
   const POOL = _readJsonScript("ar-asset-pool", window.__ASSET_POOL__ || {});
-  const I18N = (BAKED && BAKED.i18n) || {};
-  const tr = (k, fb) => (I18N && I18N[k]) || fb;
+  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
+  const LOCALE_KEY = "ar-locale";
+  const I18N_BUNDLES = (BAKED && BAKED.i18n_bundles) || {};
+  let curLocale = (BAKED && BAKED.locale) || "en";
+  try {
+    const savedLoc = localStorage.getItem(LOCALE_KEY);
+    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
+  } catch (_) {}
+  const tr = (k, fb) => {
+    const dict = I18N_BUNDLES[curLocale] || (BAKED && BAKED.i18n) || {};
+    return dict[k] || fb;
+  };
+  const applyStaticI18n = () => {
+    document.documentElement.lang = tr("lang", curLocale);
+    document.querySelectorAll("[data-i18n]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n"), "");
+      if (val) n.textContent = val;
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-title"), "");
+      if (val) n.title = val;
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
+      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
+      if (val) n.placeholder = val;
+    });
+  };
   const TOKEN_HEADER = (BAKED && BAKED.bridge_token_header) || "X-AR-Token";
   const META_PREFIX = (BAKED && BAKED.bridge_meta_prefix) || "ar";
   const META = BAKED.meta;
@@ -612,17 +637,17 @@
   function renderLeftToc(vObj, countOpen) {
     if (!el.leftToc) return;
     const summaryItems = [
-      { id: "blk-tldr", label: "Executive Summary" },
-      ...(vObj.decisions && vObj.decisions.length ? [{ id: "blk-decisions", label: "Pending Decisions" }] : [])
+      { id: "blk-tldr", label: tr("tldr_heading", "30-Second Summary") },
+      ...(vObj.decisions && vObj.decisions.length ? [{ id: "blk-decisions", label: tr("decisions_heading", "Key Decisions") }] : [])
     ];
     const headingItems = (vObj.headings || []).map((h) => ({ id: h.id, label: h.text }));
     const mkBtn = (o, idx) => {
       const c = countOpen(o.id);
       return `<button type="button" class="toc-item ${idx === 0 ? "is-active" : ""}" data-jump-block="${esc(o.id)}" title="${esc(o.label)}"><span>${esc(o.label)}</span>${c ? `<span class="toc-badge">${c}</span>` : ""}</button>`;
     };
-    let h = `<div class="toc-group-lbl">Summary</div>${summaryItems.map((o, i) => mkBtn(o, i)).join("")}`;
+    let h = `<div class="toc-group-lbl">${esc(tr("summary_grp", "Summary"))}</div>${summaryItems.map((o, i) => mkBtn(o, i)).join("")}`;
     if (headingItems.length) {
-      h += `<div class="toc-group-lbl">Specification</div>${headingItems.map((o) => mkBtn(o, -1)).join("")}`;
+      h += `<div class="toc-group-lbl">${esc(tr("spec_grp", "Specification"))}</div>${headingItems.map((o) => mkBtn(o, -1)).join("")}`;
     }
     el.leftToc.innerHTML = h;
   }
@@ -638,7 +663,7 @@
         return `<button type="button" class="rail-dec-opt ${sel ? "is-selected" : ""}" data-rail-dec="${esc(d.id)}" data-rail-val="${esc(o.value)}"><span class="rail-radio-dot" aria-hidden="true"></span><span>${esc(o.label)}</span></button>`;
       }).join("");
       const headLbl = /^\d+\./.test(String(d.title || "").trim()) ? d.title : `${di + 1}. ${d.title}`;
-      return `<div class="rail-card"><div class="rail-card-head"><span>${esc(headLbl)}</span><button type="button" class="btn-link" data-jump-block="blk-decisions">Jump</button></div>${optsHtml}</div>`;
+      return `<div class="rail-card"><div class="rail-card-head"><span>${esc(headLbl)}</span><button type="button" class="btn-link" data-jump-block="blk-decisions">${esc(tr("jump", "Jump"))}</button></div>${optsHtml}</div>`;
     }).join("");
   }
 
@@ -848,7 +873,7 @@
     const countOpen = (blk) => state.comments.filter((c) => c.block_id === blk && latestEv(c).state !== "resolved").length;
     const anchorBtn = (blk) => {
       const n = countOpen(blk);
-      return `<button type="button" class="anchor-trigger ${n ? "has-open" : ""}" data-anchor-block="${esc(blk)}">${n ? `${n} open` : "+ Comment"}</button>`;
+      return `<button type="button" class="anchor-trigger ${n ? "has-open" : ""}" data-anchor-block="${esc(blk)}">${n ? `${n} ${esc(tr("open_unit", "open"))}` : esc(tr("add_comment", "+ Comment"))}</button>`;
     };
     const stTxt = state.status === "sealed" ? tr("status_sealed", "Sealed") : (state.status === "voided" ? tr("status_voided", "Voided") : tr("status_reviewing", "In Review"));
     const tsFmt = fmtDateTime(vObj.created_at);
@@ -859,11 +884,11 @@
         <div class="session-banner">
           <div class="session-banner-meta">
             <span class="state-label ${esc(state.status)}">${stTxt}</span>
-            <span>v${vNum} of ${META.latest}</span>
+            <span>v${vNum} / ${META.latest}</span>
             ${tsFmt ? `<span title="${esc(vObj.created_at)}">${esc(tsFmt)}</span>` : ""}
             <span class="session-banner-path">#${esc(sess.session_short)} · ${esc(shortWs(META.workspace_path || META.project))}</span>
           </div>
-          ${sess.resume_cmd ? `<button type="button" class="btn-quiet" data-copy-cmd="${esc(sess.resume_cmd)}">Copy Session Cmd</button>` : ""}
+          ${sess.resume_cmd ? `<button type="button" class="btn-quiet" data-copy-cmd="${esc(sess.resume_cmd)}">${esc(tr("copy_session_cmd", "Copy Session Cmd"))}</button>` : ""}
         </div>
       </div>
     `;
@@ -893,10 +918,10 @@
               ${body}
             </article>`;
           }).join("")
-        : `<p class="comment-meta">No structural changes between v${fV} and v${tV}.</p>`;
+        : `<p class="comment-meta">${esc(tr("no_structural_changes", "No structural changes between"))} v${fV} -> v${tV}.</p>`;
 
       html += `<section class="a2ui-block" data-block-id="blk-diff">
-        <div class="block-head"><h2>Version Diff (v${fV} -> v${tV})</h2>${anchorBtn("blk-tldr")}</div>
+        <div class="block-head"><h2>${esc(tr("version_diff", "Version Diff"))} (v${fV} -> v${tV})</h2>${anchorBtn("blk-tldr")}</div>
         <div class="diff-picker-bar">
           <div class="diff-picker-controls">
             <span>${esc(tr("diff_compare_lbl", "Compare"))}</span>
@@ -931,7 +956,7 @@
               <div class="stj-item-left">
                 <label><input type="checkbox" data-stj-id="${esc(it.id)}" ${done ? "checked" : ""}><span class="stj-tag is-${esc(it.tag)}">${esc(tagLabel(it.tag))}</span><span class="stj-item-text" title="${esc(it.label)}">${esc(it.label)}</span></label>
               </div>
-              ${it.jumpBlock ? `<button type="button" class="btn-link" data-jump-block="${esc(it.jumpBlock)}">Jump</button>` : ""}
+              ${it.jumpBlock ? `<button type="button" class="btn-link" data-jump-block="${esc(it.jumpBlock)}">${esc(tr("jump", "Jump"))}</button>` : ""}
             </div>`;
           }).join("")}</div>
         </section>`;
@@ -944,7 +969,7 @@
       html += `<section class="a2ui-block" id="blk-tldr" data-block-id="blk-tldr">
         <div class="block-head"><h2>${esc(tr("tldr_heading", "Executive Summary"))}</h2>${anchorBtn("blk-tldr")}</div>
         <ul class="prose-list">${(fm.tldr && fm.tldr.length ? fm.tldr : ["Review the full specification below."]).map((t) => `<li>${renderInlineMd(t)}</li>`).join("")}</ul>
-        ${vObj.delta && vObj.delta.length ? `<div class="delta-strip"><div class="delta-strip-title" title="${esc(vObj.created_at)}">v${vNum} Changelog · ${esc(tsFmt)}</div><ul class="prose-list">${vObj.delta.map((d) => `<li>${renderInlineMd(d)}</li>`).join("")}</ul></div>` : ""}
+        ${vObj.delta && vObj.delta.length ? `<div class="delta-strip"><div class="delta-strip-title" title="${esc(vObj.created_at)}">v${vNum} ${esc(tr("changelog", "Changelog"))} · ${esc(tsFmt)}</div><ul class="prose-list">${vObj.delta.map((d) => `<li>${renderInlineMd(d)}</li>`).join("")}</ul></div>` : ""}
       </section>`;
 
       for (const vh of vObj.cockpit_viz_html || []) html += vh;
@@ -957,15 +982,15 @@
             const refLabel = d.ref ? (hMap.get(d.ref) || "Related section") : "";
             return `<div class="decision-row"><div class="decision-row-top"><span class="decision-title">${esc(d.title)}</span>
               <div class="segmented" role="radiogroup">${d.options.map((o, i) => `<input type="radio" name="dec_${esc(d.id)}" id="${esc(d.id)}-${i}" value="${esc(o.value)}" data-dec-id="${esc(d.id)}" ${cur === o.value ? "checked" : ""}><label for="${esc(d.id)}-${i}">${esc(o.label)}</label>`).join("")}</div></div>
-              <div class="decision-foot"><div class="decision-note">${renderRichNote(d.note)}</div>${d.ref ? `<button type="button" class="btn-link" data-jump-block="${esc(d.ref)}">See: ${esc(refLabel)}</button>` : ""}</div></div>`;
+              <div class="decision-foot"><div class="decision-note">${renderRichNote(d.note)}</div>${d.ref ? `<button type="button" class="btn-link" data-jump-block="${esc(d.ref)}">${esc(tr("see_ref", "See"))}: ${esc(refLabel)}</button>` : ""}</div></div>`;
           }).join("")}</div></section>`;
       }
 
-      html += `<div class="zone-divider">Full Specification · ${vObj.prose_chars} chars</div>`;
+      html += `<div class="zone-divider">${esc(tr("full_spec", "Full Specification"))} · ${vObj.prose_chars} ${esc(tr("chars_unit", "chars"))}</div>`;
       html += `<section class="a2ui-block spec-body">${vObj.body_html}</section>`;
 
       if (BAKED.older_versions && BAKED.older_versions.length) {
-        html += `<div class="zone-divider">Earlier Versions</div><section class="a2ui-block">${BAKED.older_versions.map((ov) => `<p class="prose-para">v${ov.v} · ${esc(fmtDateTime(ov.created_at))} · <a class="btn-link" href="${esc(ov.md_rel)}">${esc(ov.md_rel)}</a></p>`).join("")}</section>`;
+        html += `<div class="zone-divider">${esc(tr("earlier_versions", "Earlier Versions"))}</div><section class="a2ui-block">${BAKED.older_versions.map((ov) => `<p class="prose-para">v${ov.v} · ${esc(fmtDateTime(ov.created_at))} · <a class="btn-link" href="${esc(ov.md_rel)}">${esc(ov.md_rel)}</a></p>`).join("")}</section>`;
       }
     }
 
@@ -973,7 +998,7 @@
     el.surface.querySelectorAll(".spec-section-head .anchor-trigger").forEach((btn) => {
       const blk = btn.getAttribute("data-anchor-block");
       const n = countOpen(blk);
-      btn.textContent = n ? `${n} open` : "+ Comment";
+      btn.textContent = n ? `${n} ${tr("open_unit", "open")}` : tr("add_comment", "+ Comment");
       btn.classList.toggle("has-open", n > 0);
     });
     hydrateAssets();
@@ -984,8 +1009,8 @@
     initOutlineSpy();
 
     const opts = [
-      { id: "blk-tldr", label: "Executive Summary" },
-      ...(vObj.decisions.length ? [{ id: "blk-decisions", label: "Pending Decisions" }] : []),
+      { id: "blk-tldr", label: tr("tldr_heading", "30-Second Summary") },
+      ...(vObj.decisions.length ? [{ id: "blk-decisions", label: tr("decisions_heading", "Key Decisions") }] : []),
       ...(vObj.headings || []).map((h) => ({ id: h.id, label: h.text }))
     ];
     const prevVal = el.composerBlock.value;
@@ -1012,10 +1037,10 @@
       el.railCountPill.title = open.length ? `${open.length} open comments` : "";
       el.railCountPill.classList.toggle("is-show", open.length > 0);
     }
-    if (el.btnToggleRail) el.btnToggleRail.textContent = open.length ? `Review (${open.length})` : "Review";
+    if (el.btnToggleRail) el.btnToggleRail.textContent = open.length ? `${tr("review", "Review")} (${open.length})` : tr("review", "Review");
     const visible = state.comments.filter((c) => state.commentFilter === "all" || latestEv(c).state !== "resolved");
     if (!visible.length) {
-      el.commentList.innerHTML = `<p class="comment-meta" style="padding:4px 2px;">No ${state.commentFilter === "open" ? "open " : ""}comments yet.</p>`;
+      el.commentList.innerHTML = `<p class="comment-meta" style="padding:4px 2px;">${esc(state.commentFilter === "open" ? tr("no_open_comments", "No open comments yet.") : tr("no_comments", "No comments yet."))}</p>`;
       return;
     }
     el.commentList.innerHTML = visible.map((c) => {
@@ -1037,14 +1062,14 @@
         const key = `att:${a.id || idx}`;
         return `<button type="button" class="comment-att-thumb" data-open-att-src="${esc(src)}" data-open-att-key="${esc(key)}" data-open-att-title="${esc(c.short_id)} Attachment ${idx + 1}" title="Inspect or annotate screenshot"><img src="${esc(src)}" alt="${esc(c.short_id)} screenshot ${idx + 1}"></button>`;
       }).join("")}</div>` : "";
-      const assetBtn = c.pin && c.pin.asset ? `<button type="button" class="btn-link" data-open-asset="${esc(c.pin.asset)}">View Pin</button>` : "";
+      const assetBtn = c.pin && c.pin.asset ? `<button type="button" class="btn-link" data-open-asset="${esc(c.pin.asset)}">${esc(tr("view_pin", "View Pin"))}</button>` : "";
       return `<article class="comment-item ${res ? "resolved" : ""}">
         <div class="comment-top"><span class="comment-num">${esc(c.short_id)}</span><span class="comment-meta">@${esc(c.assignee)} · v${c.version}${pinTxt}</span></div>
         ${quoteHtml}
-        <p class="comment-text" data-jump-block="${esc(c.block_id)}" title="Jump to section">${esc(firstNote)}</p>
+        <p class="comment-text" data-jump-block="${esc(c.block_id)}" title="${esc(tr("jump", "Jump"))}">${esc(firstNote)}</p>
         ${attHtml}
-        ${res && last.note !== firstNote ? `<div class="comment-resolution">Resolved: ${esc(last.note)}</div>` : ""}
-        <div class="comment-foot"><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-jump-block="${esc(c.block_id)}">Jump</button>${assetBtn}</span><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-toggle-uid="${esc(c.uid)}">${res ? "Reopen" : "Resolve"}</button><button type="button" class="btn-link is-danger" data-delete-uid="${esc(c.uid)}">Delete</button></span></div>
+        ${res && last.note !== firstNote ? `<div class="comment-resolution">${esc(tr("resolve", "Resolved"))}: ${esc(last.note)}</div>` : ""}
+        <div class="comment-foot"><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-jump-block="${esc(c.block_id)}">${esc(tr("jump", "Jump"))}</button>${assetBtn}</span><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-toggle-uid="${esc(c.uid)}">${esc(res ? tr("reopen", "Reopen") : tr("resolve", "Resolve"))}</button><button type="button" class="btn-link is-danger" data-delete-uid="${esc(c.uid)}">${esc(tr("delete", "Delete"))}</button></span></div>
       </article>`;
     }).join("");
   }
@@ -1194,7 +1219,7 @@
           <div class="stj-head"><span class="stj-title">${esc(tr("orphan_marks_title", "Detached Highlights"))} <span class="meta-chip">${state.orphanedMarks.length}</span></span></div>
           ${state.orphanedMarks.map((mk) => `<div class="orphan-mark-row">
             <span class="orphan-mark-quote">"${esc(mk.exact || mk.text || "")}"</span>
-            <button type="button" class="btn-link is-danger" data-rm-orphan-mark="${esc(mk.id)}">Remove</button>
+            <button type="button" class="btn-link is-danger" data-rm-orphan-mark="${esc(mk.id)}">${esc(tr("remove", "Remove"))}</button>
           </div>`).join("")}
         </section>`;
       }
@@ -1232,8 +1257,8 @@
   function showSelPopoverAt(rect, mode) {
     if (!el.selPopover) return;
     el.selPopover.dataset.mode = mode;
-    if (el.btnSelMark) el.btnSelMark.textContent = mode === "mark" ? "Remove Mark" : "Highlight";
-    if (el.btnSelComment) el.btnSelComment.textContent = mode === "mark" ? "Add Comment" : "Comment Selection";
+    if (el.btnSelMark) el.btnSelMark.textContent = mode === "mark" ? tr("remove_mark", "Remove Mark") : tr("highlight", "Highlight");
+    if (el.btnSelComment) el.btnSelComment.textContent = mode === "mark" ? tr("add_note", "Add Note") : tr("comment_selection", "Comment Selection");
     el.selPopover.style.left = Math.max(12, Math.min(window.innerWidth - 220, rect.left + rect.width / 2 - 92)) + "px";
     el.selPopover.style.top = Math.max(56, rect.top - 44) + "px";
     el.selPopover.classList.add("show");
@@ -1328,7 +1353,7 @@
       return Array.from(map.values()).sort((a, b) => String(b.latest_at).localeCompare(String(a.latest_at)));
     };
     const allGroups = groupBySession(CAT.bundles);
-    if (el.lblSessionsTab) el.lblSessionsTab.textContent = `Sessions (${allGroups.length})`;
+    if (el.lblSessionsTab) el.lblSessionsTab.textContent = `${tr("sessions", "Sessions")} (${allGroups.length})`;
     const renderTree = (q) => {
       const ql = (q || "").trim().toLowerCase();
       const filtered = CAT.bundles.filter((b) => {
@@ -1337,23 +1362,23 @@
         return [b.project, b.title, b.date, s.session_title, "#" + (s.session_short || "")].join(" ").toLowerCase().includes(ql);
       });
       const groups = groupBySession(filtered);
-      if (!groups.length) { treeEl.innerHTML = `<p class="comment-meta" style="padding:8px;">No matching sessions.</p>`; return; }
+      if (!groups.length) { treeEl.innerHTML = `<p class="comment-meta" style="padding:8px;">${esc(tr("no_matching_sessions", "No matching sessions."))}</p>`; return; }
       treeEl.innerHTML = groups.map((g) => {
         const s = g.session;
-        const stat = g.open_comments ? `${g.bundles.length} reports · ${g.open_comments} open` : `${g.bundles.length} reports`;
+        const stat = g.open_comments ? `${g.bundles.length} ${tr("reports_unit", "reports")} · ${g.open_comments} ${tr("open_unit", "open")}` : `${g.bundles.length} ${tr("reports_unit", "reports")}`;
         const items = g.bundles.map((b) => {
           const isCur = b.bundle_id === BUNDLE_ID;
-          const st = b.status === "sealed" ? "Sealed" : (b.status === "voided" ? "Voided" : (b.open_comments ? `${b.open_comments} open` : "In Review"));
+          const st = b.status === "sealed" ? tr("status_sealed", "Sealed") : (b.status === "voided" ? tr("status_voided", "Voided") : (b.open_comments ? `${b.open_comments} ${tr("open_unit", "open")}` : tr("status_reviewing", "In Review")));
           return `<a class="bundle-item" href="../../${esc(b.bundle_id)}/view.html" aria-current="${isCur ? "true" : "false"}">
             <span class="bundle-item-title">${esc(b.title)}</span>
-            <span class="bundle-item-meta"><span class="status-dot ${esc(b.status)}"></span><span>v${b.latest}</span><span>${st}</span></span>
+            <span class="bundle-item-meta"><span class="status-dot ${esc(b.status)}"></span><span>v${b.latest}</span><span>${esc(st)}</span></span>
           </a>`;
         }).join("");
         return `<details class="session-group" open>
           <summary>
-            <div class="session-top-row"><span class="session-chevron" aria-hidden="true"></span><span class="session-id-tag">#${esc(s.session_short || "main")}</span><span class="session-stat">${stat}</span></div>
+            <div class="session-top-row"><span class="session-chevron" aria-hidden="true"></span><span class="session-id-tag">#${esc(s.session_short || "main")}</span><span class="session-stat">${esc(stat)}</span></div>
             <div class="session-title-full">${esc(s.session_title || "Untitled session")}</div>
-            <div class="session-sub-row"><span class="session-ws-tag">${esc(shortWs(g.workspace_path))}</span>${s.resume_cmd ? `<button type="button" class="session-copy-btn" data-copy-cmd="${esc(s.resume_cmd)}">Copy</button>` : ""}</div>
+            <div class="session-sub-row"><span class="session-ws-tag">${esc(shortWs(g.workspace_path))}</span>${s.resume_cmd ? `<button type="button" class="session-copy-btn" data-copy-cmd="${esc(s.resume_cmd)}">${esc(tr("copy", "Copy"))}</button>` : ""}</div>
           </summary>
           <div class="session-items">${items}</div>
         </details>`;
@@ -2004,7 +2029,24 @@
     syncThemeTitle();
     renderMermaidBlocks();
   });
+  const langBtn = document.getElementById("btn-lang-toggle");
+  const setLocale = (loc, persist) => {
+    if (!I18N_BUNDLES[loc]) return;
+    curLocale = loc;
+    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
+    applyStaticI18n();
+    syncThemeTitle();
+    _renderAllWithMermaid();
+    initMultiSessionSidebar();
+  };
+  if (langBtn) {
+    langBtn.addEventListener("click", () => {
+      const idx = LOCALE_ORDER.indexOf(curLocale);
+      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
+    });
+  }
   window.addEventListener("storage", (ev) => {
+    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); return; }
     if (ev.key !== TKEY) return;
     metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
     syncThemeTitle();
@@ -2112,6 +2154,7 @@
     }
   }
 
+  applyStaticI18n();
   _renderAllWithMermaid();
   initMultiSessionSidebar();
   initLiveSseBus();
