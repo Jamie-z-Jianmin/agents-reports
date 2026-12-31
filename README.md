@@ -5,7 +5,7 @@
 [![CI](https://github.com/Jamie-z-Jianmin/agents-reports/actions/workflows/ci.yml/badge.svg)](https://github.com/Jamie-z-Jianmin/agents-reports/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Live Interactive Demo](https://jamie-z-jianmin.github.io/agents-reports/) · [繁體中文說明](README.zh-TW.md) · [Design Spec](DESIGN.md) · [Security Model](SECURITY.md) · [Discussions](https://github.com/Jamie-z-Jianmin/agents-reports/discussions)
+[Live Interactive Demo](https://jamie-z-jianmin.github.io/agents-reports/) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [Design Spec](DESIGN.md) · [Security Model](SECURITY.md) · [Changelog](CHANGELOG.md) · [Discussions](https://github.com/Jamie-z-Jianmin/agents-reports/discussions)
 
 ---
 
@@ -15,13 +15,15 @@ AI coding agents write long architecture proposals, system audits, and visual UI
 
 `agents-reports` compiles plain `report.md` files into a clean, self-contained HTML review workbench with:
 
-- **Immutable version history (`v1`, `v2`, `v3`, ...)**: compare latest vs. previous versions and diffs side by side without overwriting prior drafts.
-- **Structured decision cards (`:::decision`) & inline visuals (`viz-bars`, `viz-flow`, `viz-compare`, `viz-ab`)**: lock architectural choices right alongside the full specification.
-- **Pin-point review & image markup**: highlight text, anchor comments to sections, and annotate images with pins, boxes, or freehand pen strokes in a built-in lightbox.
+- **Immutable version history (`v1`, `v2`, `v3`, ...) with Two-Pass Block IR Diff & `Still to Judge`**: compare any `vA -> vB` side by side without noise, track prior open comments across versions, highlight unread `NEW vN` updates on the shelf, and freeze `sealed`/`voided` snapshots against accidental recompile.
+- **Structured decision cards (`:::decision`) & inline visuals (`viz-bars`, `viz-flow`, `viz-compare`, `viz-ab`)**: lock architectural choices right alongside the full specification, with `publish --strict` structural & image validation.
+- **Pin-point review, W3C `TextQuoteSelector` & image markup**: highlight text with prefix/suffix anchoring (plus detached-highlight fallback), anchor comments to sections, and annotate images with pins, boxes, or freehand pen strokes in a built-in lightbox.
+- **Trilingual UI (`EN` / `繁` / `简`)**: switch between English, Traditional Chinese (`zh-Hant`), and Simplified Chinese (`zh-Hans`) live without reloading, synced across tabs via `localStorage`, or set defaults via `--locale`.
+- **Standalone zero-exfiltration export**: bundle any report into a single self-contained HTML file (`agents-reports export <bundle> --standalone --redact`) with inline images, strict SHA-256 `<meta>` CSP (`connect-src 'none'`), and zero local path leaks.
 - **Two operating modes**:
-  1. **Zero-daemon static HTML (`file://` or GitHub Pages)**: open compiled `index.html` and `view.html` anywhere offline; export patches as deterministic JSON.
-  2. **Hardened `127.0.0.1` loopback bridge (`agents-reports serve`)**: persist comments directly to `comments.json`, attach screenshots (`Cmd+V`, drag-and-drop, file picker, or macOS interactive capture), run `--on-submit` hooks (`shell=False`, JSON on `stdin`), and preview/edit allowlisted standalone `.md` files at `/md`.
-- **Cross-platform by default**: runs on macOS and Linux (Python `>= 3.10`) using `markdown-it-py`, `Pygments`, and `nh3` strict allowlist HTML sanitization.
+  1. **Zero-daemon static HTML (`file://` or GitHub Pages)**: open compiled `index.html` (zero `fetch(`) and `view.html` anywhere offline; export patches as deterministic JSON.
+  2. **Hardened `127.0.0.1` loopback bridge (`agents-reports serve`)**: single-leader SSE (`navigator.locks` + `BroadcastChannel`, zero HTTP/1.1 connection exhaustion), idempotent `client_send_id` submit with durable `review_patch.md` detached outbox, screenshot attachments (`Cmd+V`, drag-and-drop, file picker, or macOS capture), `--on-submit` hooks (`shell=False`, JSON on `stdin`), and `/md` live Markdown editing.
+- **Cross-platform by default**: runs on macOS and Linux (Python `>= 3.10`) using `markdown-it-py`, `Pygments`, and `nh3` strict allowlist HTML sanitization with per-response SHA-256 `script-src` CSP (zero `'unsafe-inline'` for scripts).
 
 ---
 
@@ -34,10 +36,13 @@ AI coding agents write long architecture proposals, system audits, and visual UI
 uvx agents-reports init my-project api-migration --title "API Gateway Migration RFC"
 
 # 2. Edit ./reports/my-project/<date>_api-migration/v1/report.md, then publish
-uvx agents-reports publish ./reports/my-project/*/v1/report.md
+uvx agents-reports publish ./reports/my-project/*/v1/report.md --strict
 
 # 3. Serve locally with live persistence & standalone /md editing
 uvx agents-reports serve --reports-dir ./reports --open
+
+# 4. Export a single-file redacted snapshot for external sharing
+uvx agents-reports export my-project/<date>_api-migration --standalone --redact
 ```
 
 ### Or install with `pip` / `uv`
@@ -153,6 +158,9 @@ git clone https://github.com/Jamie-z-Jianmin/agents-reports.git
 cd agents-reports
 uv run --with-editable '.[dev]' pytest -v
 python3 scripts/audit_oss_hygiene.py
+python3 scripts/oss_gate.py --skip-gitleaks
+# Before pushing publicly (requires local ~/.config/agents-reports/private_denylist.txt):
+python3 scripts/oss_gate.py --pre-push
 ```
 
 Build the static demo showcase locally:

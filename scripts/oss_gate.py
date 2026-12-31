@@ -48,6 +48,7 @@ ALLOWED_ROOT_FILES = {
     "LICENSE",
     "Makefile",
     "README.md",
+    "README.zh-CN.md",
     "README.zh-TW.md",
     "SECURITY.md",
     "pyproject.toml",
@@ -71,7 +72,7 @@ ALLOWED_EXTS = {
     ".yml",
     "",
 }
-DOC_FILES = ("README.md", "README.zh-TW.md", "CONTRIBUTING.md", "SECURITY.md")
+DOC_FILES = ("README.md", "README.zh-TW.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 # Residual deprecated-pattern guard (NUL-masking exemptions before checking bare occurrences)

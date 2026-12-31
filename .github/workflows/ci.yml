@@ -30,7 +30,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Run OSS hygiene gate
-        run: python3 scripts/audit_oss_hygiene.py
+        run: |
+          python3 scripts/audit_oss_hygiene.py
+          python3 scripts/oss_gate.py --skip-gitleaks
 
       - name: Install package with dev extras
         run: |
