@@ -817,6 +817,31 @@ def test_playwright_trilingual_live_switch_shelf_and_view(tmp_path: Path) -> Non
             browser.close()
 
 
+def test_bridge_server_bind_avoids_blocking_getfqdn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS CI regression: BridgeServer.server_bind must not call socket.getfqdn() (35s reverse-DNS stall)."""
+    reports_root = tmp_path / "reports"
+    cache_dir = tmp_path / "cache"
+    reports_root.mkdir()
+    cache_dir.mkdir()
+
+    def _forbid_getfqdn(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("BridgeServer.server_bind() must not invoke blocking socket.getfqdn()")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_getfqdn)
+    srv = bridge.BridgeServer(
+        ("127.0.0.1", 0),
+        bridge.BridgeHandler,
+        token="test-bind-token-123456",
+        reports_root=reports_root,
+        cache_dir=cache_dir,
+    )
+    try:
+        assert srv.server_name == "127.0.0.1"
+        assert srv.server_port > 0
+    finally:
+        srv.server_close()
+
+
 def test_p1_4_signal_shutdown_non_blocking_while_sse_lock_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-4: SIGTERM handler must not acquire sse_lock synchronously on the main thread (no self-deadlock)."""
     import signal
@@ -826,18 +851,28 @@ def test_p1_4_signal_shutdown_non_blocking_while_sse_lock_held(tmp_path: Path, m
     reports_root.mkdir()
     cache_dir.mkdir()
 
-    # 1. Verify signal handler returns immediately even when main thread holds server.sse_lock
+    # 1. Verify signal handler returns immediately and _bg_shutdown starts while main thread still holds server.sse_lock
     handler_returned = threading.Event()
+    bg_entered_close = threading.Event()
+    lock_held_when_bg_entered = False
     orig_serve_forever = bridge.BridgeServer.serve_forever
+    orig_close_all_sse = bridge.BridgeServer.close_all_sse
+
+    def _wrapped_close_all_sse(self_srv: bridge.BridgeServer, reason: str = "idle-shutdown") -> None:
+        nonlocal lock_held_when_bg_entered
+        lock_held_when_bg_entered = self_srv.sse_lock.locked()
+        bg_entered_close.set()
+        orig_close_all_sse(self_srv, reason)
 
     def _serve_and_self_signal(self_srv: bridge.BridgeServer, poll_interval: float = 0.5) -> None:
         with self_srv.sse_lock:
             os.kill(os.getpid(), signal.SIGTERM)
-            # Give Python a tick to run the signal handler synchronously on main thread
-            time.sleep(0.05)
+            assert bg_entered_close.wait(timeout=3.0), "_bg_shutdown did not start while sse_lock was held"
+            assert lock_held_when_bg_entered is True
             handler_returned.set()
         orig_serve_forever(self_srv, poll_interval=0.05)
 
+    monkeypatch.setattr(bridge.BridgeServer, "close_all_sse", _wrapped_close_all_sse)
     monkeypatch.setattr(bridge.BridgeServer, "serve_forever", _serve_and_self_signal)
     old_sigterm = signal.getsignal(signal.SIGTERM)
     old_sigint = signal.getsignal(signal.SIGINT)
@@ -851,6 +886,8 @@ def test_p1_4_signal_shutdown_non_blocking_while_sse_lock_held(tmp_path: Path, m
         )
         assert rc == 0
         assert handler_returned.is_set()
+        assert bg_entered_close.is_set()
+        assert lock_held_when_bg_entered is True
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
         signal.signal(signal.SIGINT, old_sigint)
@@ -862,6 +899,7 @@ def test_p1_4_subprocess_sigterm_closes_sse_cleanly(tmp_path: Path) -> None:
 
     reports_root = tmp_path / "reports"
     cache_dir = tmp_path / "cache"
+    stderr_log = tmp_path / "bridge_stderr.log"
     reports_root.mkdir()
     cache_dir.mkdir()
 
@@ -869,28 +907,32 @@ def test_p1_4_subprocess_sigterm_closes_sse_cleanly(tmp_path: Path) -> None:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "agents_reports",
-            "serve",
-            "--reports-dir",
-            str(reports_root),
-            "--cache-dir",
-            str(cache_dir),
-            "--port",
-            str(port),
-            "--idle-timeout",
-            "0",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    with stderr_log.open("wb") as err_fh:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agents_reports",
+                "serve",
+                "--reports-dir",
+                str(reports_root),
+                "--cache-dir",
+                str(cache_dir),
+                "--port",
+                str(port),
+                "--idle-timeout",
+                "0",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=err_fh,
+        )
     base_url = f"http://127.0.0.1:{port}"
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err_txt = stderr_log.read_text(encoding="utf-8", errors="replace")
+                pytest.fail(f"Bridge exited early (rc={proc.returncode}): {err_txt}")
             try:
                 st, _ = _http_json("GET", f"{base_url}/api/health", timeout=0.5)
                 if st == 200:
@@ -898,20 +940,38 @@ def test_p1_4_subprocess_sigterm_closes_sse_cleanly(tmp_path: Path) -> None:
             except Exception:
                 time.sleep(0.1)
         else:
-            pytest.fail("Bridge failed to start")
+            err_txt = stderr_log.read_text(encoding="utf-8", errors="replace")
+            pytest.fail(f"Bridge failed to start within 15s (poll={proc.poll()}): {err_txt}")
 
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        stream = opener.open(f"{base_url}/api/events", timeout=3.0)
+        stream = opener.open(f"{base_url}/api/events", timeout=10.0)
         try:
-            header_chunk = stream.readline() + stream.readline() + stream.readline() + stream.readline()
-            assert b"ready" in header_chunk
+            header_lines: List[bytes] = []
+            while len(header_lines) < 16:
+                line = stream.readline()
+                if not line:
+                    break
+                header_lines.append(line)
+                if b"ready" in line:
+                    break
+            assert any(b"ready" in ln for ln in header_lines), f"Missing ready event: {header_lines!r}"
+
             proc.send_signal(signal.SIGTERM)
-            tail = stream.read(512)
-            assert b"event: idle-shutdown" in tail
+            shutdown_seen = False
+            tail_lines: List[bytes] = []
+            while len(tail_lines) < 32:
+                line = stream.readline()
+                if not line:
+                    break
+                tail_lines.append(line)
+                if b"event: idle-shutdown" in line:
+                    shutdown_seen = True
+                    break
+            assert shutdown_seen, f"Missing event: idle-shutdown in SSE stream: {tail_lines!r}"
         finally:
             stream.close()
 
-        rc = proc.wait(timeout=5.0)
+        rc = proc.wait(timeout=10.0)
         assert rc == 0
     finally:
         if proc.poll() is None:
