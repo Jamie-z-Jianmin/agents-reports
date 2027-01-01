@@ -688,7 +688,7 @@
       es.addEventListener("shelf_updated", () => { onBus("shelf_updated"); if (bc) bc.postMessage({ type: "shelf_updated" }); });
       es.addEventListener("bundle_updated", () => { onBus("bundle_updated"); if (bc) bc.postMessage({ type: "bundle_updated" }); });
       es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => done(true, "evicted"));
+      es.addEventListener("evicted", () => done(false, "evicted"));
       es.onerror = () => done(true, "idle-shutdown");
       window.addEventListener("pagehide", () => done(false), { once: true });
     });

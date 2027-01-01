@@ -1068,7 +1068,7 @@
         ${quoteHtml}
         <p class="comment-text" data-jump-block="${esc(c.block_id)}" title="${esc(tr("jump", "Jump"))}">${esc(firstNote)}</p>
         ${attHtml}
-        ${res && last.note !== firstNote ? `<div class="comment-resolution">${esc(tr("resolve", "Resolved"))}: ${esc(last.note)}</div>` : ""}
+        ${res && last.note !== firstNote ? `<div class="comment-resolution">${esc(tr("resolved", "Resolved"))}: ${esc(last.note)}</div>` : ""}
         <div class="comment-foot"><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-jump-block="${esc(c.block_id)}">${esc(tr("jump", "Jump"))}</button>${assetBtn}</span><span style="display:inline-flex;gap:10px;"><button type="button" class="btn-link" data-toggle-uid="${esc(c.uid)}">${esc(res ? tr("reopen", "Reopen") : tr("resolve", "Resolve"))}</button><button type="button" class="btn-link is-danger" data-delete-uid="${esc(c.uid)}">${esc(tr("delete", "Delete"))}</button></span></div>
       </article>`;
     }).join("");
@@ -1295,7 +1295,7 @@
     html += `</div>`;
     el.lbStage.innerHTML = html;
     if (el.btnLightboxZoom) {
-      el.btnLightboxZoom.textContent = state.lightboxZoom === "100" ? "Zoom: 100%" : (state.lightboxZoom === "150" ? "Zoom: 150%" : "Zoom: Fit");
+      el.btnLightboxZoom.textContent = state.lightboxZoom === "100" ? "Zoom: 100%" : (state.lightboxZoom === "150" ? "Zoom: 150%" : tr("zoom_fit", "Zoom: Fit"));
     }
   }
 
@@ -1334,7 +1334,8 @@
     }
   };
 
-  function initMultiSessionSidebar() {
+  let multiSessionBound = false;
+  function renderMultiSessionSidebar() {
     const CAT = window.__AGENTS_REPORTS_CATALOG__;
     const treeEl = document.getElementById("project-tree");
     if (!CAT || !Array.isArray(CAT.bundles) || !treeEl) return;
@@ -1354,39 +1355,44 @@
     };
     const allGroups = groupBySession(CAT.bundles);
     if (el.lblSessionsTab) el.lblSessionsTab.textContent = `${tr("sessions", "Sessions")} (${allGroups.length})`;
-    const renderTree = (q) => {
-      const ql = (q || "").trim().toLowerCase();
-      const filtered = CAT.bundles.filter((b) => {
-        if (!ql) return true;
-        const s = sessOf(b);
-        return [b.project, b.title, b.date, s.session_title, "#" + (s.session_short || "")].join(" ").toLowerCase().includes(ql);
-      });
-      const groups = groupBySession(filtered);
-      if (!groups.length) { treeEl.innerHTML = `<p class="comment-meta" style="padding:8px;">${esc(tr("no_matching_sessions", "No matching sessions."))}</p>`; return; }
-      treeEl.innerHTML = groups.map((g) => {
-        const s = g.session;
-        const stat = g.open_comments ? `${g.bundles.length} ${tr("reports_unit", "reports")} · ${g.open_comments} ${tr("open_unit", "open")}` : `${g.bundles.length} ${tr("reports_unit", "reports")}`;
-        const items = g.bundles.map((b) => {
-          const isCur = b.bundle_id === BUNDLE_ID;
-          const st = b.status === "sealed" ? tr("status_sealed", "Sealed") : (b.status === "voided" ? tr("status_voided", "Voided") : (b.open_comments ? `${b.open_comments} ${tr("open_unit", "open")}` : tr("status_reviewing", "In Review")));
-          return `<a class="bundle-item" href="../../${esc(b.bundle_id)}/view.html" aria-current="${isCur ? "true" : "false"}">
-            <span class="bundle-item-title">${esc(b.title)}</span>
-            <span class="bundle-item-meta"><span class="status-dot ${esc(b.status)}"></span><span>v${b.latest}</span><span>${esc(st)}</span></span>
-          </a>`;
-        }).join("");
-        return `<details class="session-group" open>
-          <summary>
-            <div class="session-top-row"><span class="session-chevron" aria-hidden="true"></span><span class="session-id-tag">#${esc(s.session_short || "main")}</span><span class="session-stat">${esc(stat)}</span></div>
-            <div class="session-title-full">${esc(s.session_title || "Untitled session")}</div>
-            <div class="session-sub-row"><span class="session-ws-tag">${esc(shortWs(g.workspace_path))}</span>${s.resume_cmd ? `<button type="button" class="session-copy-btn" data-copy-cmd="${esc(s.resume_cmd)}">${esc(tr("copy", "Copy"))}</button>` : ""}</div>
-          </summary>
-          <div class="session-items">${items}</div>
-        </details>`;
-      }).join("");
-    };
-    renderTree("");
     const searchEl = document.getElementById("shelf-search");
-    if (searchEl) searchEl.addEventListener("input", (e) => renderTree(e.target.value));
+    const ql = ((searchEl && searchEl.value) || "").trim().toLowerCase();
+    const filtered = CAT.bundles.filter((b) => {
+      if (!ql) return true;
+      const s = sessOf(b);
+      return [b.project, b.title, b.date, s.session_title, "#" + (s.session_short || "")].join(" ").toLowerCase().includes(ql);
+    });
+    const groups = groupBySession(filtered);
+    if (!groups.length) { treeEl.innerHTML = `<p class="comment-meta" style="padding:8px;">${esc(tr("no_matching_sessions", "No matching sessions."))}</p>`; return; }
+    treeEl.innerHTML = groups.map((g) => {
+      const s = g.session;
+      const stat = g.open_comments ? `${g.bundles.length} ${tr("reports_unit", "reports")} · ${g.open_comments} ${tr("open_unit", "open")}` : `${g.bundles.length} ${tr("reports_unit", "reports")}`;
+      const items = g.bundles.map((b) => {
+        const isCur = b.bundle_id === BUNDLE_ID;
+        const st = b.status === "sealed" ? tr("status_sealed", "Sealed") : (b.status === "voided" ? tr("status_voided", "Voided") : (b.open_comments ? `${b.open_comments} ${tr("open_unit", "open")}` : tr("status_reviewing", "In Review")));
+        return `<a class="bundle-item" href="../../${esc(b.bundle_id)}/view.html" aria-current="${isCur ? "true" : "false"}">
+          <span class="bundle-item-title">${esc(b.title)}</span>
+          <span class="bundle-item-meta"><span class="status-dot ${esc(b.status)}"></span><span>v${b.latest}</span><span>${esc(st)}</span></span>
+        </a>`;
+      }).join("");
+      return `<details class="session-group" open>
+        <summary>
+          <div class="session-top-row"><span class="session-chevron" aria-hidden="true"></span><span class="session-id-tag">#${esc(s.session_short || "main")}</span><span class="session-stat">${esc(stat)}</span></div>
+          <div class="session-title-full">${esc(s.session_title || "Untitled session")}</div>
+          <div class="session-sub-row"><span class="session-ws-tag">${esc(shortWs(g.workspace_path))}</span>${s.resume_cmd ? `<button type="button" class="session-copy-btn" data-copy-cmd="${esc(s.resume_cmd)}">${esc(tr("copy", "Copy"))}</button>` : ""}</div>
+        </summary>
+        <div class="session-items">${items}</div>
+      </details>`;
+    }).join("");
+  }
+  function initMultiSessionSidebar() {
+    renderMultiSessionSidebar();
+    if (multiSessionBound) return;
+    const treeEl = document.getElementById("project-tree");
+    if (!treeEl) return;
+    multiSessionBound = true;
+    const searchEl = document.getElementById("shelf-search");
+    if (searchEl) searchEl.addEventListener("input", () => renderMultiSessionSidebar());
     treeEl.addEventListener("click", (e) => {
       const cp = e.target.closest("[data-copy-cmd]");
       if (cp) {
@@ -2037,7 +2043,7 @@
     applyStaticI18n();
     syncThemeTitle();
     _renderAllWithMermaid();
-    initMultiSessionSidebar();
+    renderMultiSessionSidebar();
   };
   if (langBtn) {
     langBtn.addEventListener("click", () => {
@@ -2107,7 +2113,7 @@
     if (!IS_BRIDGE || typeof EventSource === "undefined" || isSseDormantForToken()) return;
     const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
     const handleEvent = (type, payload) => {
-      if (type === "idle-shutdown" || type === "evicted") {
+      if (type === "idle-shutdown") {
         if (!payload || !payload.token || payload.token === BRIDGE_TOKEN) markSseDormantForToken();
         return;
       }
@@ -2126,6 +2132,7 @@
       const closeAndRelease = (dormant, reason) => {
         if (closed) return;
         closed = true;
+        state.sseActive = false;
         try { es.close(); } catch (_) {}
         if (dormant) {
           markSseDormantForToken();
@@ -2143,7 +2150,7 @@
       es.addEventListener("bundle_updated", (e) => emit("bundle_updated", e.data));
       es.addEventListener("shelf_updated", (e) => emit("shelf_updated", e.data));
       es.addEventListener("idle-shutdown", () => closeAndRelease(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => closeAndRelease(true, "evicted"));
+      es.addEventListener("evicted", () => closeAndRelease(false, "evicted"));
       es.onerror = () => closeAndRelease(true, "idle-shutdown");
       window.addEventListener("pagehide", () => closeAndRelease(false), { once: true });
     });

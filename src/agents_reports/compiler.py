@@ -180,44 +180,54 @@ def _lock_depth(name: str) -> int:
 
 @contextlib.contextmanager
 def bundle_lock(bundle_dir: Path) -> Iterator[None]:
-    """Acquire per-bundle cross-process POSIX flock (.bundle.lock). Never nest catalog_lock inside."""
+    """Acquire per-bundle cross-process POSIX flock (.bundle.lock). Never nest locks on the same thread."""
     if _lock_depth("catalog_depth") > 0:
         raise RuntimeError("Lock hierarchy violation: cannot acquire bundle_lock while holding catalog_lock")
+    if _lock_depth("bundle_depth") > 0:
+        raise RuntimeError("Lock hierarchy violation: bundle_lock is non-reentrant on the same thread")
     bundle_dir.mkdir(parents=True, exist_ok=True)
     lock_path = bundle_dir / ".bundle.lock"
     fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
     try:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        acquired = True
         _LOCK_STATE.bundle_depth = _lock_depth("bundle_depth") + 1
         yield
     finally:
-        _LOCK_STATE.bundle_depth = max(0, _lock_depth("bundle_depth") - 1)
         try:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if acquired:
+                _LOCK_STATE.bundle_depth = max(0, _lock_depth("bundle_depth") - 1)
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             fh.close()
 
 
 @contextlib.contextmanager
 def catalog_lock(reports_root: Path) -> Iterator[None]:
-    """Acquire shelf-wide cross-process POSIX flock (.catalog.lock). Must never nest inside bundle_lock."""
+    """Acquire shelf-wide cross-process POSIX flock (.catalog.lock). Never nest locks on the same thread."""
     if _lock_depth("bundle_depth") > 0:
         raise RuntimeError("Lock hierarchy violation: release bundle_lock before acquiring catalog_lock")
+    if _lock_depth("catalog_depth") > 0:
+        raise RuntimeError("Lock hierarchy violation: catalog_lock is non-reentrant on the same thread")
     reports_root.mkdir(parents=True, exist_ok=True)
     lock_path = reports_root / ".catalog.lock"
     fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
     try:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        acquired = True
         _LOCK_STATE.catalog_depth = _lock_depth("catalog_depth") + 1
         yield
     finally:
-        _LOCK_STATE.catalog_depth = max(0, _lock_depth("catalog_depth") - 1)
         try:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if acquired:
+                _LOCK_STATE.catalog_depth = max(0, _lock_depth("catalog_depth") - 1)
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             fh.close()
 
@@ -1613,7 +1623,7 @@ def render_bundle_view_html(
       <div class="dialog-head">
         <h2 id="lightbox-title" data-i18n="lightbox_title">{html_lib.escape(tr["lightbox_title"])}</h2>
         <div style="display:flex;align-items:center;gap:8px;">
-          <button type="button" class="btn-quiet" id="btn-lightbox-zoom" title="Cycle fit, 100%, and 150% zoom">{html_lib.escape(tr["zoom_fit"])}</button>
+          <button type="button" class="btn-quiet" id="btn-lightbox-zoom" data-i18n="zoom_fit" title="Cycle fit, 100%, and 150% zoom">{html_lib.escape(tr["zoom_fit"])}</button>
           <button type="button" class="btn-quiet" id="btn-close-lightbox" data-i18n="close_esc">{html_lib.escape(tr["close_esc"])}</button>
         </div>
       </div>
@@ -2359,6 +2369,21 @@ def cmd_publish(
 
     bid = f"{bdir.parent.name}/{bdir.name}"
     meta_path = bdir / "meta.json"
+    if meta_path.is_file() and (bdir / "view.html").is_file() and not force_recompile_sealed:
+        with bundle_lock(bdir):
+            try:
+                pre_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                pre_meta = {}
+            if pre_meta.get("status") in ("sealed", "voided"):
+                return 3, {
+                    "ok": False,
+                    "bundle_id": bid,
+                    "error": (
+                        f"Bundle {bid} is {pre_meta.get('status')} and frozen; "
+                        "reopen first or pass --force-recompile-sealed."
+                    ),
+                }
     if meta_path.is_file() and not no_ingest:
         ingest_downloads_patches(paths, target_bundle_id=bid, hooks=eff_hooks)
 

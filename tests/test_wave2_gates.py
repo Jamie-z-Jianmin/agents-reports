@@ -815,3 +815,245 @@ def test_playwright_trilingual_live_switch_shelf_and_view(tmp_path: Path) -> Non
         finally:
             ctx.close()
             browser.close()
+
+
+def test_p1_4_signal_shutdown_non_blocking_while_sse_lock_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-4: SIGTERM handler must not acquire sse_lock synchronously on the main thread (no self-deadlock)."""
+    import signal
+
+    reports_root = tmp_path / "reports"
+    cache_dir = tmp_path / "cache"
+    reports_root.mkdir()
+    cache_dir.mkdir()
+
+    # 1. Verify signal handler returns immediately even when main thread holds server.sse_lock
+    handler_returned = threading.Event()
+    orig_serve_forever = bridge.BridgeServer.serve_forever
+
+    def _serve_and_self_signal(self_srv: bridge.BridgeServer, poll_interval: float = 0.5) -> None:
+        with self_srv.sse_lock:
+            os.kill(os.getpid(), signal.SIGTERM)
+            # Give Python a tick to run the signal handler synchronously on main thread
+            time.sleep(0.05)
+            handler_returned.set()
+        orig_serve_forever(self_srv, poll_interval=0.05)
+
+    monkeypatch.setattr(bridge.BridgeServer, "serve_forever", _serve_and_self_signal)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
+    old_sigint = signal.getsignal(signal.SIGINT)
+    try:
+        rc = bridge.run_server(
+            reports_root=reports_root,
+            cache_dir=cache_dir,
+            host="127.0.0.1",
+            port=0,
+            idle_timeout_sec=0,
+        )
+        assert rc == 0
+        assert handler_returned.is_set()
+    finally:
+        signal.signal(signal.SIGTERM, old_sigterm)
+        signal.signal(signal.SIGINT, old_sigint)
+
+
+def test_p1_4_subprocess_sigterm_closes_sse_cleanly(tmp_path: Path) -> None:
+    """P1-4 E2E: Sending SIGTERM to live bridge closes active SSE clients with idle-shutdown and exits rc=0."""
+    import signal
+
+    reports_root = tmp_path / "reports"
+    cache_dir = tmp_path / "cache"
+    reports_root.mkdir()
+    cache_dir.mkdir()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "agents_reports",
+            "serve",
+            "--reports-dir",
+            str(reports_root),
+            "--cache-dir",
+            str(cache_dir),
+            "--port",
+            str(port),
+            "--idle-timeout",
+            "0",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                st, _ = _http_json("GET", f"{base_url}/api/health", timeout=0.5)
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            pytest.fail("Bridge failed to start")
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        stream = opener.open(f"{base_url}/api/events", timeout=3.0)
+        try:
+            header_chunk = stream.readline() + stream.readline() + stream.readline() + stream.readline()
+            assert b"ready" in header_chunk
+            proc.send_signal(signal.SIGTERM)
+            tail = stream.read(512)
+            assert b"event: idle-shutdown" in tail
+        finally:
+            stream.close()
+
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+
+
+@pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="playwright not installed in active interpreter")
+def test_p1_5_playwright_sse_eviction_does_not_poison_dormant_and_i18n_fixes(tmp_path: Path) -> None:
+    """P1-5 + i18n gaps: SSE evicted must NOT set global ar-sse-dormant-origin; verify resolved label, zoom_fit, sidebar listener dedup, and md_editor recent list i18n."""
+    srv, thread, base_url, _token = _start_test_bridge(tmp_path)
+    try:
+        paths = compiler.get_paths(reports_dir=str(tmp_path / "reports"), cache_dir=str(tmp_path / "cache"))
+        v1_md = tmp_path / "reports" / "demo" / "2027-01-01_evict-i18n" / "v1" / "report.md"
+        v1_md.parent.mkdir(parents=True)
+        v1_md.write_text(
+            "---\nschema: agents-reports/report/v1\ntitle: Eviction & i18n Check\nstatus: reviewing\ntldr:\n  - \"Verify evicted SSE and trilingual polish\"\n---\n\n## Section One\nBody paragraph.\n",
+            encoding="utf-8",
+        )
+        rc, pub = compiler.cmd_publish(
+            md_file=str(v1_md), paths=paths, project="demo", slug="evict-i18n", date_str="2027-01-01", no_ingest=True, locale="zh-Hant"
+        )
+        assert rc == 0
+        bid = pub["bundle_id"]
+        bdir = tmp_path / "reports" / bid
+
+        # Add a resolved comment with a resolution note distinct from the opening note
+        c_obj = compiler.load_comments(bdir, bid)
+        c_obj["comments"] = [{
+            "short_id": "#1",
+            "uid": "u-res-1",
+            "block_id": "section-one",
+            "version": 1,
+            "author": "reviewer",
+            "assignee": "agent",
+            "events": [
+                {"event_uid": "e-res-1", "ts": "2027-01-01T00:00:00Z", "state": "waiting", "actor": "reviewer", "note": "Initial question"},
+                {"event_uid": "e-res-2", "ts": "2027-01-01T00:01:00Z", "state": "resolved", "actor": "agent", "note": "Fixed in v1"},
+            ],
+        }]
+        compiler.atomic_write_json(bdir / "comments.json", c_obj)
+        rc2, _ = compiler.cmd_publish(
+            md_file=str(v1_md), paths=paths, project="demo", slug="evict-i18n", date_str="2027-01-01", no_ingest=True, locale="zh-Hant"
+        )
+        assert rc2 == 0
+        assert 'id="btn-lightbox-zoom" data-i18n="zoom_fit"' in (bdir / "view.html").read_text(encoding="utf-8")
+
+        md_doc = tmp_path / "standalone_i18n.md"
+        md_doc.write_text("# Standalone Doc\n\nHello i18n.\n", encoding="utf-8")
+
+        view_url = f"{base_url}/reports/{bid}/view.html"
+        shelf_url = f"{base_url}/reports/"
+        md_url = f"{base_url}/md?path={urllib.parse.quote(str(md_doc))}"
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with sync_playwright() as p:
+            browser = _launch_browser(p)
+            ctx1 = browser.new_context()
+            ctx2 = browser.new_context()
+            extra_streams = []
+            try:
+                # 1. Open view.html in ctx1 -> becomes SSE client #1
+                pg1 = ctx1.new_page()
+                errs: List[str] = []
+                pg1.on("pageerror", lambda e: errs.append(str(e)))
+                pg1.goto(view_url, wait_until="domcontentloaded")
+                time.sleep(0.4)
+
+                # Open 2 more SSE connections to force eviction of pg1 (MAX_SSE_CLIENTS = 2)
+                for _ in range(2):
+                    sp = opener.open(f"{base_url}/api/events", timeout=3.0)
+                    _ = sp.readline() + sp.readline() + sp.readline() + sp.readline()
+                    extra_streams.append(sp)
+                time.sleep(0.4)
+
+                # P1-5: pg1 was evicted, yet localStorage ar-sse-dormant-origin MUST remain null!
+                dormant_val = pg1.evaluate("() => localStorage.getItem('ar-sse-dormant-origin')")
+                assert dormant_val is None, f"Eviction wrongly poisoned dormant flag: {dormant_val}"
+                lbl = pg1.locator("#draft-status-label").text_content() or ""
+                assert "dormant" not in lbl.lower() and "休眠" not in lbl
+
+                # Also verify shelf.js does not mark dormant on eviction
+                pg_shelf = ctx2.new_page()
+                pg_shelf.goto(shelf_url, wait_until="domcontentloaded")
+                time.sleep(0.4)
+                for _ in range(2):
+                    sp = opener.open(f"{base_url}/api/events", timeout=3.0)
+                    _ = sp.readline() + sp.readline() + sp.readline() + sp.readline()
+                    extra_streams.append(sp)
+                time.sleep(0.4)
+                assert pg_shelf.evaluate("() => localStorage.getItem('ar-sse-dormant-origin')") is None
+
+                # 2. Verify i18n fixes on view.html (resolved prefix, #btn-lightbox-zoom, no duplicate sidebar listeners)
+                pg1.locator("#btn-toggle-rail").click()
+                pg1.locator("label[for='cf-all']").click()
+                res_txt_hant = pg1.locator(".comment-resolution").first.text_content() or ""
+                assert res_txt_hant.startswith("已解決:"), f"Expected 已解決:, got {res_txt_hant!r}"
+                assert pg1.locator("#btn-lightbox-zoom").text_content() == "縮放：適配"
+
+                # Switch 繁 -> 简
+                pg1.locator("#btn-lang-toggle").click()
+                res_txt_hans = pg1.locator(".comment-resolution").first.text_content() or ""
+                assert res_txt_hans.startswith("已解决:"), f"Expected 已解决:, got {res_txt_hans!r}"
+                assert pg1.locator("#btn-lightbox-zoom").text_content() == "缩放：适配"
+
+                # Switch 简 -> EN
+                pg1.locator("#btn-lang-toggle").click()
+                res_txt_en = pg1.locator(".comment-resolution").first.text_content() or ""
+                assert res_txt_en.startswith("Resolved:"), f"Expected Resolved:, got {res_txt_en!r}"
+                assert pg1.locator("#btn-lightbox-zoom").text_content() == "Zoom: Fit"
+
+                # 3. Verify md_editor.js updates renderRecentList() on locale switch + no dormant on eviction
+                pg_md = ctx1.new_page()
+                pg_md.goto(md_url, wait_until="domcontentloaded")
+                time.sleep(0.4)
+                for _ in range(2):
+                    sp = opener.open(f"{base_url}/api/events", timeout=3.0)
+                    _ = sp.readline() + sp.readline() + sp.readline() + sp.readline()
+                    extra_streams.append(sp)
+                time.sleep(0.4)
+                assert pg_md.evaluate("() => localStorage.getItem('ar-sse-dormant-origin')") is None
+
+                # Filter recent list to an unmatched query so empty-state text renders
+                pg_md.locator("#lbl-recent-tab").click()
+                pg_md.locator("#md-recent-search").fill("__no_such_file__")
+                assert "No other recent files." in (pg_md.locator("#md-recent-list").text_content() or "")
+                pg_md.locator("#btn-lang-toggle").click()  # EN -> zh-Hant
+                assert "尚無其他最近檔案。" in (pg_md.locator("#md-recent-list").text_content() or "")
+                pg_md.locator("#btn-lang-toggle").click()  # zh-Hant -> zh-Hans
+                assert "暂无其他最近文件。" in (pg_md.locator("#md-recent-list").text_content() or "")
+                assert errs == []
+            finally:
+                for sp in extra_streams:
+                    try:
+                        sp.close()
+                    except Exception:
+                        pass
+                ctx1.close()
+                ctx2.close()
+                browser.close()
+    finally:
+        srv.close_all_sse("idle-shutdown")
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)

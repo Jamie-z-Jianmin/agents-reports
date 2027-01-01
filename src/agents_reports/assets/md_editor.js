@@ -592,7 +592,7 @@
         if (bc) bc.postMessage({ type: "md_updated", payload: data });
       });
       es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => done(true, "evicted"));
+      es.addEventListener("evicted", () => done(false, "evicted"));
       es.onerror = () => done(true, "idle-shutdown");
       window.addEventListener("pagehide", () => done(false), { once: true });
     });
@@ -614,6 +614,8 @@
     renderToc();
     const tabLbl = document.getElementById("lbl-recent-tab");
     if (tabLbl) tabLbl.textContent = recentDocsCache.length ? `${tr("recent", "Recent")} (${recentDocsCache.length})` : tr("recent", "Recent");
+    const recInp = document.getElementById("md-recent-search");
+    renderRecentList(recInp ? recInp.value : "");
   };
   if (langBtn) {
     langBtn.addEventListener("click", () => {

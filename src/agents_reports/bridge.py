@@ -1347,7 +1347,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "delivery_status": "detached_pending",
         }
         if dispatch:
-            short_cmd = str(body.get("short_cmd") or "").strip() or event["inspect_cmd"]
+            short_cmd = event["inspect_cmd"]
             custom_res = self.server.hooks.deliver_review(
                 event,
                 server=self.server,
@@ -1593,11 +1593,22 @@ def run_server(
     write_bridge_state(cdir, host, server.server_port, filename=state_fn)
 
     stop_event = threading.Event()
+    shutdown_triggered = False
+
+    def _bg_shutdown() -> None:
+        stop_event.set()
+        try:
+            server.close_all_sse("idle-shutdown")
+            time.sleep(0.05)
+        finally:
+            server.shutdown()
 
     def _shutdown_handler(_signum: int, _frame: Any) -> None:
-        stop_event.set()
-        server.close_all_sse("idle-shutdown")
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        nonlocal shutdown_triggered
+        if shutdown_triggered:
+            return
+        shutdown_triggered = True
+        threading.Thread(target=_bg_shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)

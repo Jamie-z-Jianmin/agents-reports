@@ -246,3 +246,109 @@ def test_w1_4_bridge_hooks_protocol_custom_header_and_zh_hant_locale(tmp_path: P
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_p1_1_frozen_bundle_blocks_before_downloads_ingest(tmp_path: Path) -> None:
+    """P1-1: cmd_publish on sealed/voided bundle must fail with rc=3 BEFORE ingest_downloads_patches mutates state or deletes patches."""
+    reports_dir = tmp_path / "reports"
+    cache_dir = tmp_path / "cache"
+    downloads_dir = tmp_path / "downloads"
+    reports_dir.mkdir()
+    cache_dir.mkdir()
+    downloads_dir.mkdir()
+    paths = compiler.get_paths(reports_dir=str(reports_dir), cache_dir=str(cache_dir))
+    paths["downloads_dir"] = downloads_dir
+
+    rc_i, md_p = compiler.cmd_init(project="frz", slug="no-ingest-sealed", date_str="2027-01-01", paths=paths)
+    assert rc_i == 0
+    rc_p, res_p = compiler.cmd_publish(md_file=md_p, paths=paths, no_ingest=True)
+    assert rc_p == 0
+    bid = res_p["bundle_id"]
+    bdir = reports_dir / bid
+
+    rc_s, _ = compiler.cmd_seal_reopen(bundle_id=bid, target_status="sealed", paths=paths)
+    assert rc_s == 0
+
+    meta_before = (bdir / "meta.json").read_bytes()
+    comments_before = (bdir / "comments.json").read_bytes()
+    view_before = (bdir / "view.html").read_bytes()
+
+    patch_file = downloads_dir / "__ar_patch__20270101_01.json"
+    patch_file.write_text(
+        json.dumps({
+            "schema": compiler.SCHEMA_PATCH,
+            "bundle_id": bid,
+            "base_v": 1,
+            "status": "reviewing",
+            "exported_at_ms": 1700000099000,
+            "owner_seq": 2,
+            "decisions": {},
+            "comments": [{
+                "short_id": "#1",
+                "uid": "u-sealed-1",
+                "block_id": "blk-context",
+                "version": 1,
+                "author": "reviewer",
+                "assignee": "agent",
+                "events": [{"event_uid": "ev-sealed-1", "ts": "2027-01-01T00:00:00Z", "state": "waiting", "actor": "reviewer", "note": "Should not be ingested"}],
+            }],
+            "marks": [],
+        }),
+        encoding="utf-8",
+    )
+
+    rc_blocked, blocked_res = compiler.cmd_publish(md_file=md_p, paths=paths, no_ingest=False)
+    assert rc_blocked == 3
+    assert "frozen" in blocked_res["error"].lower()
+    assert (bdir / "meta.json").read_bytes() == meta_before
+    assert (bdir / "comments.json").read_bytes() == comments_before
+    assert (bdir / "view.html").read_bytes() == view_before
+    assert patch_file.is_file(), "Patch file must NOT be consumed or deleted when bundle is frozen"
+
+
+def test_p1_2_lock_reentrancy_guard_and_flock_error_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-2: Same-thread reentrancy raises RuntimeError instead of self-deadlock; failed LOCK_EX does not corrupt depth or call LOCK_UN."""
+    reports_dir = tmp_path / "reports"
+    bdir = reports_dir / "locktest" / "2027-01-01_reentrant"
+    bdir.mkdir(parents=True)
+
+    # Same-thread bundle_lock reentrancy raises RuntimeError immediately
+    with compiler.bundle_lock(bdir):
+        with pytest.raises(RuntimeError, match="non-reentrant"):
+            with compiler.bundle_lock(bdir):
+                pass
+
+    # Same-thread catalog_lock reentrancy raises RuntimeError immediately
+    with compiler.catalog_lock(reports_dir):
+        with pytest.raises(RuntimeError, match="non-reentrant"):
+            with compiler.catalog_lock(reports_dir):
+                pass
+
+    # Depth counters remain clean and locks can be acquired normally afterward
+    assert compiler._lock_depth("bundle_depth") == 0
+    assert compiler._lock_depth("catalog_depth") == 0
+
+    if compiler.fcntl is not None:
+        calls: list[int] = []
+        orig_flock = compiler.fcntl.flock
+
+        def _failing_flock(fd: int, op: int) -> None:
+            calls.append(op)
+            if op == compiler.fcntl.LOCK_EX:
+                raise OSError("simulated LOCK_EX failure")
+            orig_flock(fd, op)
+
+        monkeypatch.setattr(compiler.fcntl, "flock", _failing_flock)
+
+        with pytest.raises(OSError, match="simulated LOCK_EX failure"):
+            with compiler.bundle_lock(bdir):
+                pass
+        assert compiler.fcntl.LOCK_UN not in calls
+        assert compiler._lock_depth("bundle_depth") == 0
+
+        calls.clear()
+        with pytest.raises(OSError, match="simulated LOCK_EX failure"):
+            with compiler.catalog_lock(reports_dir):
+                pass
+        assert compiler.fcntl.LOCK_UN not in calls
+        assert compiler._lock_depth("catalog_depth") == 0
