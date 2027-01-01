@@ -919,6 +919,34 @@ def test_p1_4_subprocess_sigterm_closes_sse_cleanly(tmp_path: Path) -> None:
             proc.wait(timeout=3.0)
 
 
+def test_p1_5_sse_eviction_and_i18n_static_guards() -> None:
+    """Headless CI guard for P1-5 SSE eviction handling and f1357db trilingual i18n fixes (runs without Playwright)."""
+    from agents_reports import i18n
+
+    assets_dir = REPO_ROOT / "src" / "agents_reports" / "assets"
+    view_js = (assets_dir / "view.js").read_text(encoding="utf-8")
+    shelf_js = (assets_dir / "shelf.js").read_text(encoding="utf-8")
+    md_editor_js = (assets_dir / "md_editor.js").read_text(encoding="utf-8")
+    compiler_py = (REPO_ROOT / "src" / "agents_reports" / "compiler.py").read_text(encoding="utf-8")
+
+    # P1-5: evicted must close locally without marking global dormant
+    assert 'es.addEventListener("evicted", () => closeAndRelease(false, "evicted"));' in view_js
+    assert 'type === "idle-shutdown" || type === "evicted"' not in view_js
+    assert 'es.addEventListener("evicted", () => done(false, "evicted"));' in shelf_js
+    assert 'es.addEventListener("evicted", () => done(false, "evicted"));' in md_editor_js
+
+    # i18n gaps: distinct resolved status key, sidebar dedup, md_editor recent list refresh, lightbox zoom data-i18n
+    for loc, expected_resolved in (("en", "Resolved"), ("zh-Hant", "已解決"), ("zh-Hans", "已解决")):
+        bundle = i18n.get_strings(loc)
+        assert bundle["resolved"] == expected_resolved
+        assert bundle["resolved"] != bundle["resolve"]
+    assert 'tr("resolved", "Resolved")' in view_js
+    assert "renderMultiSessionSidebar();" in view_js
+    assert "if (el.lightbox && el.lightbox.open) renderLightboxStage();" in view_js
+    assert "renderRecentList(recInp ? recInp.value : \"\");" in md_editor_js
+    assert 'id="btn-lightbox-zoom" data-i18n="zoom_fit"' in compiler_py
+
+
 @pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="playwright not installed in active interpreter")
 def test_p1_5_playwright_sse_eviction_does_not_poison_dormant_and_i18n_fixes(tmp_path: Path) -> None:
     """P1-5 + i18n gaps: SSE evicted must NOT set global ar-sse-dormant-origin; verify resolved label, zoom_fit, sidebar listener dedup, and md_editor recent list i18n."""

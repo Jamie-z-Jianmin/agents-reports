@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from agents_reports import bridge, compiler
 from agents_reports.hooks import HookDispatcher, build_submit_event

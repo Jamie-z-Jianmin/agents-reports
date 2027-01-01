@@ -2044,6 +2044,7 @@
     syncThemeTitle();
     _renderAllWithMermaid();
     renderMultiSessionSidebar();
+    if (el.lightbox && el.lightbox.open) renderLightboxStage();
   };
   if (langBtn) {
     langBtn.addEventListener("click", () => {
