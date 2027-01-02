@@ -550,77 +550,76 @@ def test_playwright_w2_2_idle_shutdown_zero_zombie_reconnects(tmp_path: Path) ->
     assert rc == 0
     bid = pub["bundle_id"]
 
-    # Pick a free port and launch real bridge subprocess with 3s idle timeout
+    # Pick a free port and launch Playwright browser BEFORE starting 3s idle-timeout bridge
+    # so Chrome cold-start latency never consumes the bridge's 3s idle window before tab #1 connects.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "agents_reports",
-            "serve",
-            "--reports-dir",
-            str(reports_root),
-            "--cache-dir",
-            str(cache_dir),
-            "--port",
-            str(port),
-            "--idle-timeout",
-            "3",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    base_url = f"http://127.0.0.1:{port}"
-    try:
-        # Wait for bridge health
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            try:
-                st, _ = _http_json("GET", f"{base_url}/api/health", timeout=0.5)
-                if st == 200:
-                    break
-            except Exception:
-                time.sleep(0.1)
-        else:
-            pytest.fail("Bridge failed to start")
+    with sync_playwright() as p:
+        browser = _launch_browser(p)
+        context = browser.new_context()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agents_reports",
+                "serve",
+                "--reports-dir",
+                str(reports_root),
+                "--cache-dir",
+                str(cache_dir),
+                "--port",
+                str(port),
+                "--idle-timeout",
+                "3",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        post_exit_events: List[str] = []
+        bridge_exited = False
 
-        with sync_playwright() as p:
-            browser = _launch_browser(p)
-            context = browser.new_context()
-            post_exit_events: List[str] = []
-            bridge_exited = False
+        def _on_req(req: Any) -> None:
+            if bridge_exited and "/api/events" in req.url:
+                post_exit_events.append(req.url)
 
-            def _on_req(req: Any) -> None:
-                if bridge_exited and "/api/events" in req.url:
-                    post_exit_events.append(req.url)
+        context.on("request", _on_req)
+        try:
+            # Wait for bridge health
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    st, _ = _http_json("GET", f"{base_url}/api/health", timeout=0.5)
+                    if st == 200:
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            else:
+                pytest.fail("Bridge failed to start")
 
-            context.on("request", _on_req)
-            try:
-                pages = []
-                for _ in range(8):
-                    pg = context.new_page()
-                    pg.goto(f"{base_url}/reports/{bid}/view.html", wait_until="domcontentloaded")
-                    pages.append(pg)
+            pages = []
+            for _ in range(8):
+                pg = context.new_page()
+                pg.goto(f"{base_url}/reports/{bid}/view.html", wait_until="domcontentloaded")
+                pages.append(pg)
 
-                # Wait for bridge to exit cleanly via idle timeout (3s + poll margin)
-                proc.wait(timeout=10.0)
-                bridge_exited = True
+            # Wait for bridge to exit cleanly via idle timeout (3s + poll margin)
+            proc.wait(timeout=10.0)
+            bridge_exited = True
 
-                # Observe for 10 seconds -> MUST see 0 reconnect requests!
-                time.sleep(10.0)
-                assert len(post_exit_events) == 0, f"Zombie SSE reconnects detected: {post_exit_events}"
-                lbl = pages[0].locator("#draft-status-label").text_content() or ""
-                assert "dormant" in lbl.lower() or "休眠" in lbl
-            finally:
-                context.close()
-                browser.close()
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=3.0)
+            # Observe for 10 seconds -> MUST see 0 reconnect requests!
+            time.sleep(10.0)
+            assert len(post_exit_events) == 0, f"Zombie SSE reconnects detected: {post_exit_events}"
+            lbl = pages[0].locator("#draft-status-label").text_content() or ""
+            assert "dormant" in lbl.lower() or "休眠" in lbl
+        finally:
+            context.close()
+            browser.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3.0)
 
 
 @pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="playwright not installed in active interpreter")
@@ -984,16 +983,15 @@ def test_p1_5_sse_eviction_and_i18n_static_guards() -> None:
     from agents_reports import i18n
 
     assets_dir = REPO_ROOT / "src" / "agents_reports" / "assets"
+    ar_shell_js = (assets_dir / "ar_shell.js").read_text(encoding="utf-8")
     view_js = (assets_dir / "view.js").read_text(encoding="utf-8")
-    shelf_js = (assets_dir / "shelf.js").read_text(encoding="utf-8")
     md_editor_js = (assets_dir / "md_editor.js").read_text(encoding="utf-8")
     compiler_py = (REPO_ROOT / "src" / "agents_reports" / "compiler.py").read_text(encoding="utf-8")
 
-    # P1-5: evicted must close locally without marking global dormant
-    assert 'es.addEventListener("evicted", () => closeAndRelease(false, "evicted"));' in view_js
+    # P1-5: evicted must close locally without marking global dormant (unified in ar_shell.js)
+    assert 'es.addEventListener("evicted", () => done(false, "evicted"));' in ar_shell_js
+    assert 'type === "idle-shutdown" || type === "evicted"' not in ar_shell_js
     assert 'type === "idle-shutdown" || type === "evicted"' not in view_js
-    assert 'es.addEventListener("evicted", () => done(false, "evicted"));' in shelf_js
-    assert 'es.addEventListener("evicted", () => done(false, "evicted"));' in md_editor_js
 
     # i18n gaps: distinct resolved status key, sidebar dedup, md_editor recent list refresh, lightbox zoom data-i18n
     for loc, expected_resolved in (("en", "Resolved"), ("zh-Hant", "已解決"), ("zh-Hans", "已解决")):

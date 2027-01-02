@@ -80,35 +80,40 @@ MAX_SSE_CLIENTS = 2
 MAX_APPLIED_SEND_IDS = 64
 BLOCKED_SEGMENTS = {".ssh", ".gnupg", ".aws", ".git", ".kube", ".config", ".git-credentials"}
 
-HTML_CSP = (
-    "default-src 'none'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "object-src 'none'; "
-    "base-uri 'none'"
-)
 SVG_SANDBOX_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'"
-_INLINE_SCRIPT_RE = re.compile(r"<script(\b[^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
+_SCRIPT_SRC_ATTR_RE = re.compile(r"\bsrc\s*=", re.IGNORECASE)
+_SCRIPT_JSON_TYPE_RE = re.compile(r"\btype\s*=\s*[\"']application/json[\"']", re.IGNORECASE)
 
 
 def build_html_csp(html_bytes: bytes) -> str:
-    """Compute exact per-response SHA-256 script-src hashes so HTTP CSP never needs 'unsafe-inline' for scripts."""
+    """Compute exact per-response SHA-256 script-src hashes in linear time (zero regex backtracking)."""
     text = html_bytes.decode("utf-8", errors="replace")
+    low = text.lower()
     hashes: List[str] = []
-    for m in _INLINE_SCRIPT_RE.finditer(text):
-        attrs = m.group(1) or ""
-        if re.search(r"\bsrc\s*=", attrs, re.IGNORECASE):
+    pos = 0
+    n = len(low)
+    while pos < n:
+        start = low.find("<script", pos)
+        if start < 0:
+            break
+        after_tag = start + 7
+        if after_tag < n and (low[after_tag].isalnum() or low[after_tag] in ("-", "_")):
+            pos = after_tag
             continue
-        if re.search(r"\btype\s*=\s*[\"']application/json[\"']", attrs, re.IGNORECASE):
-            continue
-        digest = base64.b64encode(hashlib.sha256(m.group(2).encode("utf-8")).digest()).decode("ascii")
-        tok = f"'sha256-{digest}'"
-        if tok not in hashes:
-            hashes.append(tok)
+        gt = low.find(">", after_tag)
+        if gt < 0:
+            break
+        close = low.find("</script>", gt + 1)
+        if close < 0:
+            break
+        attrs = text[after_tag:gt]
+        if not _SCRIPT_SRC_ATTR_RE.search(attrs) and not _SCRIPT_JSON_TYPE_RE.search(attrs):
+            body = text[gt + 1 : close]
+            digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+            tok = f"'sha256-{digest}'"
+            if tok not in hashes:
+                hashes.append(tok)
+        pos = close + 9
     script_src = "script-src 'self'" + ((" " + " ".join(hashes)) if hashes else "")
     return (
         "default-src 'none'; "
@@ -512,7 +517,27 @@ class BridgeServer(ThreadingHTTPServer):
         self.sse_queues: collections.deque = collections.deque()
         self.sse_shutdown = threading.Event()
         self.report_jobs: Dict[str, Dict[str, Any]] = {}
+        self._csp_cache_lock = threading.Lock()
+        self._csp_cache: Dict[Tuple[str, int, int], str] = {}
         super().__init__(server_address, RequestHandlerClass)
+
+    def get_cached_html_csp(self, target: Path, data: bytes) -> str:
+        """Cache per-file SHA-256 CSP keyed by (path, mtime_ns, size) for files whose <script> blocks are unchanged."""
+        try:
+            st = target.stat()
+            key = (str(target), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return build_html_csp(data)
+        with self._csp_cache_lock:
+            hit = self._csp_cache.get(key)
+        if hit is not None:
+            return hit
+        csp = build_html_csp(data)
+        with self._csp_cache_lock:
+            if len(self._csp_cache) >= 128:
+                self._csp_cache.pop(next(iter(self._csp_cache)))
+            self._csp_cache[key] = csp
+        return csp
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -629,6 +654,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         sandbox_attachment: bool = False,
         filename: str = "",
         cache_control: str = "no-store",
+        csp_override: Optional[str] = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -643,7 +669,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
         elif is_html:
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", build_html_csp(data))
+            self.send_header("Content-Security-Policy", csp_override or build_html_csp(data))
         self.end_headers()
         self.wfile.write(data)
 
@@ -988,8 +1014,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             text = data.decode("utf-8", errors="replace")
             is_root_index = target == (root / "index.html")
+            cached_csp = None if is_root_index else self.server.get_cached_html_csp(target, data)
             text = self._inject_bridge_meta(text, include_recent_md=is_root_index)
-            self._send_bytes(200, text.encode("utf-8"), ctype, is_html=True)
+            self._send_bytes(200, text.encode("utf-8"), ctype, is_html=True, csp_override=cached_csp)
             return
         self._send_bytes(200, data, ctype)
 

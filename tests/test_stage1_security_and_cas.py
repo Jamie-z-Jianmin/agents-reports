@@ -426,13 +426,16 @@ def test_diff_short_token_does_not_suppress_gone_and_shelf_auto_heal(tmp_path: P
 
 
 def test_p0_css_and_shelf_sse_static_invariants() -> None:
-    """P0-5: Verify <=860px specificity fix, .l-foot wrap, .btn-link nowrap, and shelf.js payload relay + zero fetch(."""
+    """P0-5: Verify <=860px specificity fix, .l-foot wrap, .btn-link nowrap, and ar_shell/shelf payload relay + zero fetch(."""
     assets = Path(__file__).resolve().parents[1] / "src" / "agents_reports" / "assets"
     css = (assets / "shared.css").read_text(encoding="utf-8")
     shelf_js = (assets / "shelf.js").read_text(encoding="utf-8")
+    ar_shell_js = (assets / "ar_shell.js").read_text(encoding="utf-8")
     assert ".shelf-shell, .workbench-3, .workbench-3.rail-open" in css
     assert "flex-wrap: wrap;" in css
     assert "white-space: nowrap; flex-shrink: 0;" in css
     assert "fetch(" not in shelf_js
-    assert 'relay("bundle_updated", e.data)' in shelf_js
-    assert "if (isUnloading) { done(false); return; }" in shelf_js
+    assert "fetch(" not in ar_shell_js
+    assert "relay(evName, e.data)" in ar_shell_js
+    assert '"bundle_updated"' in shelf_js
+    assert "if (isUnloading) { done(false); return; }" in ar_shell_js

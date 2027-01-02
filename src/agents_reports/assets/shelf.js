@@ -1,63 +1,30 @@
 (() => {
   "use strict";
-  const _readJsonScript = (id, fallback) => {
-    const node = document.getElementById(id);
-    if (node && node.textContent) {
-      try { return JSON.parse(node.textContent); } catch (_) {}
-    }
-    return fallback;
-  };
-  const SHELF_CFG = _readJsonScript("ar-shelf-config", {});
-  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
-  const LOCALE_KEY = "ar-locale";
+  const S = window.__AR_SHELL__;
+  const SHELF_CFG = S.readJsonScript("ar-shelf-config", {});
   const I18N_BUNDLES = SHELF_CFG.i18n_bundles || {};
-  let curLocale = SHELF_CFG.locale || "en";
-  try {
-    const savedLoc = localStorage.getItem(LOCALE_KEY);
-    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
-  } catch (_) {}
-  const tr = (k, fb) => {
-    const dict = I18N_BUNDLES[curLocale] || SHELF_CFG.i18n || {};
-    return dict[k] || fb;
-  };
-  const applyStaticI18n = () => {
-    document.documentElement.lang = tr("lang", curLocale);
-    document.querySelectorAll("[data-i18n]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n"), "");
-      if (val) n.textContent = val;
-    });
-    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-title"), "");
-      if (val) n.title = val;
-    });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
-      if (val) n.placeholder = val;
-    });
-  };
   const META_PREFIX = SHELF_CFG.bridgeMetaPrefix || "ar";
   const WIN_PREFIX = SHELF_CFG.bridgeWindowPrefix || "AR";
   const CAT = window.__AGENTS_REPORTS_CATALOG__ || { bundles: [], sessions: [] };
-  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const fmtDateTime = (raw) => {
-    const s = String(raw || "").trim();
-    if (!s) return "";
-    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
-    if (m) return `${m[1]} ${m[2]}`;
-    const d = s.match(/^(\d{4}-\d{2}-\d{2})/);
-    return d ? d[1] : s;
-  };
-  const shortWs = (ws) => String(ws || "").replace(/^~\/projects\//i, "");
+  const { esc, fmtDateTime, shortWs } = S;
   const aLbl = (a) => String(a || "agent");
-  const toast = document.getElementById("toast");
-  let tt = null;
-  const showToast = (m) => { toast.textContent = m; toast.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => toast.classList.remove("show"), 2200); };
+  const showToast = S.createToast(document.getElementById("toast"), 2200);
+  let themeCtrl = null;
+  const i18nCtrl = S.createI18n({
+    bundles: I18N_BUNDLES,
+    fallbackDict: SHELF_CFG.i18n || {},
+    defaultLocale: SHELF_CFG.locale || "en",
+    btn: document.getElementById("btn-lang-toggle"),
+    onChange: () => {
+      if (themeCtrl) themeCtrl.syncThemeTitle();
+      renderAll();
+    }
+  });
+  const { tr, applyStaticI18n } = i18nCtrl;
 
   const LKEY = "ar-shelf-layout";
   const SKEY = "ar-tree-collapsed";
-  const TKEY = "ar-color-scheme";
   const OPENED_KEY = "ar-opened-versions";
-  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
   const readOpenedMap = () => {
     try { const raw = localStorage.getItem(OPENED_KEY); return raw ? (JSON.parse(raw) || {}) : {}; } catch (_) { return {}; }
   };
@@ -577,7 +544,12 @@
     syncLayoutButtons();
     renderBoard();
   });
-  document.getElementById("shelf-search").addEventListener("input", (e) => { st.q = e.target.value; renderBoard(); });
+  let searchTimer = null;
+  document.getElementById("shelf-search").addEventListener("input", (e) => {
+    st.q = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => renderBoard(), 120);
+  });
   document.addEventListener("click", (e) => {
     const cp = e.target.closest("[data-copy-cmd]");
     if (cp) {
@@ -612,108 +584,28 @@
   const toggleBtn = document.getElementById("btn-toggle-tree");
   if (toggleBtn) toggleBtn.addEventListener("click", () => document.getElementById("pane-tree").classList.toggle("is-open"));
 
-  const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeBtn = document.getElementById("btn-theme-toggle");
-  const syncThemeTitle = () => {
-    const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    const cur = (metaScheme.content === "dark" || metaScheme.content === "light") ? metaScheme.content : sys;
-    themeBtn.title = cur === "dark" ? "Switch to light theme" : "Switch to dark theme";
-  };
-  syncThemeTitle();
-  themeBtn.addEventListener("click", () => {
-    const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    let curSt = null; try { curSt = localStorage.getItem(TKEY); } catch (_) {}
-    const next = (curSt || sys) === "dark" ? "light" : "dark";
-    if (next === sys) { try { localStorage.removeItem(TKEY); } catch (_) {} metaScheme.content = "light dark"; }
-    else { try { localStorage.setItem(TKEY, next); } catch (_) {} metaScheme.content = next; }
-    syncThemeTitle();
+  themeCtrl = S.createTheme({
+    btn: document.getElementById("btn-theme-toggle"),
+    tr
   });
-  const langBtn = document.getElementById("btn-lang-toggle");
-  const setLocale = (loc, persist) => {
-    if (!I18N_BUNDLES[loc]) return;
-    curLocale = loc;
-    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
-    applyStaticI18n();
-    syncThemeTitle();
-    renderAll();
-  };
-  if (langBtn) {
-    langBtn.addEventListener("click", () => {
-      const idx = LOCALE_ORDER.indexOf(curLocale);
-      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
-    });
-  }
 
   window.addEventListener("storage", (ev) => {
-    if (ev.key === OPENED_KEY) { openedVersions = readOpenedMap(); renderBoard(); return; }
-    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); return; }
-    if (ev.key !== TKEY) return;
-    metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
-    syncThemeTitle();
+    if (ev.key === OPENED_KEY) { openedVersions = readOpenedMap(); renderBoard(); }
   });
 
-  function initShelfSseBus() {
-    if (!BRIDGE_TOKEN || !(window.location.protocol === "http:" || window.location.protocol === "https:") || typeof EventSource === "undefined") return;
-    const isDormant = () => {
-      try {
-        const obj = JSON.parse(localStorage.getItem(SSE_DORMANT_KEY) || "null");
-        return Boolean(obj && obj.origin === location.origin && obj.token === BRIDGE_TOKEN);
-      } catch (_) { return false; }
-    };
-    const markDormant = () => {
-      try { localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: BRIDGE_TOKEN, ts: Date.now() })); } catch (_) {}
-    };
-    if (isDormant()) return;
-    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
-    let isUnloading = false;
-    const onBus = (type) => {
-      if (type === "shelf_updated" || type === "bundle_updated") {
-        if (!st.q.trim()) { isUnloading = true; window.location.reload(); }
+  let sseBus = null;
+  sseBus = S.initSseBus({
+    token: BRIDGE_TOKEN,
+    events: ["ready", "shelf_updated", "bundle_updated"],
+    onEvent: (type) => {
+      if ((type === "shelf_updated" || type === "bundle_updated") && !st.q.trim()) {
+        if (sseBus) sseBus.markUnloading();
+        window.location.reload();
       }
-    };
-    if (bc) bc.onmessage = (ev) => { if (ev.data && ev.data.type) onBus(ev.data.type); };
-    const runLeader = () => new Promise((resolve) => {
-      if (isDormant()) { resolve(); return; }
-      const es = new EventSource("/api/events");
-      let closed = false;
-      const done = (dormant, reason) => {
-        if (closed) return;
-        closed = true;
-        try { es.close(); } catch (_) {}
-        if (dormant) {
-          markDormant();
-          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: BRIDGE_TOKEN } });
-        }
-        resolve();
-      };
-      const markUnloading = () => { isUnloading = true; done(false); };
-      window.addEventListener("beforeunload", markUnloading, { once: true });
-      window.addEventListener("pagehide", markUnloading, { once: true });
-      const relay = (type, raw) => {
-        let data = {};
-        try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
-        if (bc) bc.postMessage({ type, payload: data });
-        onBus(type);
-      };
-      es.addEventListener("ready", (e) => relay("ready", e.data));
-      es.addEventListener("shelf_updated", (e) => relay("shelf_updated", e.data));
-      es.addEventListener("bundle_updated", (e) => relay("bundle_updated", e.data));
-      es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => done(false, "evicted"));
-      es.onerror = () => {
-        if (isUnloading) { done(false); return; }
-        done(true, "idle-shutdown");
-      };
-    });
-    if (navigator.locks && typeof navigator.locks.request === "function") {
-      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
-    } else {
-      runLeader();
     }
-  }
+  });
 
   applyStaticI18n();
   renderAll();
   if (HAS_MD_BRIDGE) refreshRecentMdDocs();
-  initShelfSseBus();
 })();

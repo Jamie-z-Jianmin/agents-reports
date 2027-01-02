@@ -152,15 +152,35 @@ def atomic_write_json(target: Path, obj: Any) -> None:
 
 
 def safe_json_for_script(obj: Any) -> str:
-    """Serialize JSON safely for embedding inside HTML <script> tags (prevents </script> and line-separator breakouts)."""
+    """Serialize JSON safely for embedding inside HTML <script> tags without bloating every HTML tag."""
     return (
         json.dumps(obj, ensure_ascii=False)
-        .replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
+        .replace("</", "\\u003c/")
+        .replace("<!--", "\\u003c!--")
+        .replace("-->", "--\\u003e")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
+
+
+def _read_frontmatter_header(path: Path, max_bytes: int = 16384) -> str:
+    """Read only the leading YAML frontmatter block (up to max_bytes) to avoid scanning huge report bodies."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(max_bytes)
+    except OSError:
+        return ""
+    text = head.decode("utf-8", errors="replace")
+    if not (text.startswith("---\n") or text.startswith("---\r\n")):
+        return ""
+    m = re.search(r"\r?\n---\r?(?:\n|$)", text[4:])
+    if m:
+        return text[: 4 + m.end()]
+    # Fallback for unusually large frontmatter (>16 KB)
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return text
 
 
 def _inject_exactly_once(template: str, marker: str, replacement: str) -> str:
@@ -1445,6 +1465,53 @@ CHEVRON_SVG_HTML = (
 )
 
 
+_VCACHE_SCHEMA = "vcache-v1"
+
+
+def _version_cache_key(
+    raw_md: str,
+    vdir: Path,
+    vnum: int,
+    *,
+    qlmd_bin: Optional[Path],
+    redact: bool,
+    blocked_segments: set[str],
+) -> str:
+    h = hashlib.sha256()
+    h.update(_VCACHE_SCHEMA.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(str(vnum).encode("ascii"))
+    h.update(b"\x00")
+    h.update(b"1" if redact else b"0")
+    h.update(b"\x00")
+    h.update(str(qlmd_bin or "").encode("utf-8"))
+    h.update(b"\x00")
+    h.update(",".join(sorted(blocked_segments)).encode("utf-8"))
+    h.update(b"\x00")
+    h.update(raw_md.encode("utf-8"))
+    assets_dir = vdir / "assets"
+    if assets_dir.is_dir():
+        for p in sorted(assets_dir.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    st = p.stat()
+                    h.update(f"\x00{p.relative_to(vdir).as_posix()}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                except OSError:
+                    pass
+    return h.hexdigest()[:32]
+
+
+def _slim_diff_for_bake(diff_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip redundant full old_text/new_text from unchanged diff items before baking into view.html."""
+    slim_items: List[Dict[str, Any]] = []
+    for it in diff_obj.get("items") or []:
+        if it.get("status") == "unchanged":
+            slim_items.append({**it, "old_text": "", "new_text": ""})
+        else:
+            slim_items.append(it)
+    return {**diff_obj, "items": slim_items}
+
+
 def render_bundle_view_html(
     bundle_dir: Path,
     meta: Dict[str, Any],
@@ -1469,8 +1536,13 @@ def render_bundle_view_html(
     )
     embed_v_nums = all_v_nums[-MAX_EMBED_VERSIONS:] if all_v_nums else [latest_v]
 
+    vcache_dir: Optional[Path] = None
+    if paths is not None and paths.get("cache_dir"):
+        vcache_dir = Path(paths["cache_dir"]) / "vcache"
+
     asset_pool: Dict[str, str] = {}
     compiled_versions: Dict[str, Dict[str, Any]] = {}
+    blocks_ir_by_v: Dict[int, List[Dict[str, Any]]] = {}
     older_versions: List[Dict[str, Any]] = []
     any_mermaid = False
 
@@ -1492,7 +1564,81 @@ def render_bundle_view_html(
         raw_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
         if redact:
             raw_md = _redact_markdown_source(raw_md)
-        pre = preprocess_markdown(raw_md)
+
+        cached_entry: Optional[Dict[str, Any]] = None
+        ckey = ""
+        if vcache_dir is not None and md_path.is_file():
+            ckey = _version_cache_key(
+                raw_md, vdir, vnum, qlmd_bin=qlmd_bin, redact=redact, blocked_segments=eff_blocked
+            )
+            cfile = vcache_dir / f"{ckey}.json"
+            if cfile.is_file():
+                try:
+                    loaded = json.loads(cfile.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and loaded.get("schema") == _VCACHE_SCHEMA:
+                        cached_entry = loaded
+                except Exception:
+                    cached_entry = None
+
+        if cached_entry is not None:
+            pre = {
+                "frontmatter": cached_entry["frontmatter"],
+                "cockpit_viz_html": cached_entry["cockpit_viz_html"],
+                "decisions": cached_entry["decisions"],
+                "prose_chars": cached_entry["prose_chars"],
+                "abridgement_warning": cached_entry["abridgement_warning"],
+                "strict_issues": cached_entry["strict_issues"],
+                "clean_md": cached_entry.get("clean_md", ""),
+            }
+            body_html = cached_entry["body_html"]
+            headings = cached_entry["headings"]
+            has_mermaid = bool(cached_entry["has_mermaid"])
+            blocks_ir = cached_entry["blocks_ir"]
+            for ak, av in (cached_entry.get("asset_pool") or {}).items():
+                asset_pool[ak] = av
+        else:
+            pre = preprocess_markdown(raw_md)
+            v_assets: Dict[str, str] = {}
+            body_html, headings, has_mermaid = compile_report_body(
+                clean_md=pre["clean_md"],
+                slots=pre["slots"],
+                version_dir=vdir,
+                version_num=vnum,
+                asset_pool=v_assets,
+                qlmd_bin=qlmd_bin,
+                blocked_segments=eff_blocked,
+            )
+            asset_pool.update(v_assets)
+            blocks_ir = extract_blocks_ir(
+                raw_md,
+                frontmatter=pre["frontmatter"],
+                decisions=pre["decisions"],
+                headings=headings,
+            )
+            if vcache_dir is not None and ckey:
+                try:
+                    vcache_dir.mkdir(parents=True, exist_ok=True)
+                    atomic_write_json(
+                        vcache_dir / f"{ckey}.json",
+                        {
+                            "schema": _VCACHE_SCHEMA,
+                            "frontmatter": pre["frontmatter"],
+                            "cockpit_viz_html": pre["cockpit_viz_html"],
+                            "decisions": pre["decisions"],
+                            "prose_chars": pre["prose_chars"],
+                            "abridgement_warning": pre["abridgement_warning"],
+                            "strict_issues": pre.get("strict_issues") or [],
+                            "clean_md": pre["clean_md"],
+                            "body_html": body_html,
+                            "headings": headings,
+                            "has_mermaid": has_mermaid,
+                            "blocks_ir": blocks_ir,
+                            "asset_pool": v_assets,
+                        },
+                    )
+                except OSError:
+                    pass
+
         if pre["abridgement_warning"] and vnum == latest_v:
             warnings.append(
                 f"[WARN] {meta['bundle_id']} v{vnum}: contains decisions but prose has only {pre['prose_chars']} chars (< 500)."
@@ -1525,23 +1671,9 @@ def render_bundle_view_html(
                     warnings.append(
                         f"[WARN] {meta['bundle_id']} v{vnum}: cannot publish sealed with {open_cnt} open comment(s)"
                     )
-        body_html, headings, has_mermaid = compile_report_body(
-            clean_md=pre["clean_md"],
-            slots=pre["slots"],
-            version_dir=vdir,
-            version_num=vnum,
-            asset_pool=asset_pool,
-            qlmd_bin=qlmd_bin,
-            blocked_segments=eff_blocked,
-        )
-        blocks_ir = extract_blocks_ir(
-            raw_md,
-            frontmatter=pre["frontmatter"],
-            decisions=pre["decisions"],
-            headings=headings,
-        )
         if has_mermaid:
             any_mermaid = True
+        blocks_ir_by_v[vnum] = blocks_ir
         compiled_versions[vkey] = {
             "v": vnum,
             "created_at": vmeta.get("created_at") or "",
@@ -1552,7 +1684,6 @@ def render_bundle_view_html(
             "cockpit_viz_html": pre["cockpit_viz_html"],
             "decisions": pre["decisions"],
             "headings": headings,
-            "blocks_ir": blocks_ir,
             "body_html": body_html,
             "has_mermaid": has_mermaid,
             "prose_chars": pre["prose_chars"],
@@ -1560,11 +1691,10 @@ def render_bundle_view_html(
             "report_md": "" if redact else raw_md,
         }
 
+    # Precompute all ordered version pairs among embed_v_nums (<= 3 pairs) in Python DP LCS
+    diffs_map: Dict[str, Dict[str, Any]] = {}
     latest_diff: Optional[Dict[str, Any]] = None
     if len(embed_v_nums) >= 2:
-        prev_vnum = embed_v_nums[-2]
-        old_ir = (compiled_versions.get(f"v{prev_vnum}") or {}).get("blocks_ir") or []
-        new_ir = (compiled_versions.get(f"v{latest_v}") or {}).get("blocks_ir") or []
         ann_ids: set[str] = set()
         ann_quotes: Dict[str, List[str]] = {}
         for c in comments_obj.get("comments") or []:
@@ -1582,9 +1712,21 @@ def render_bundle_view_html(
                 qtxt = str(mk.get("exact") or mk.get("text") or "")
                 if qtxt:
                     ann_quotes.setdefault(blk, []).append(qtxt)
-        latest_diff = diff_blocks_ir(old_ir, new_ir, annotated_block_ids=ann_ids, annotated_quotes=ann_quotes)
-        latest_diff["from_v"] = prev_vnum
-        latest_diff["to_v"] = latest_v
+        prev_vnum = embed_v_nums[-2]
+        for idx_a, va in enumerate(embed_v_nums):
+            for vb in embed_v_nums[idx_a + 1 :]:
+                d_obj = diff_blocks_ir(
+                    blocks_ir_by_v.get(va) or [],
+                    blocks_ir_by_v.get(vb) or [],
+                    annotated_block_ids=ann_ids,
+                    annotated_quotes=ann_quotes,
+                )
+                d_obj["from_v"] = va
+                d_obj["to_v"] = vb
+                slim_d = _slim_diff_for_bake(d_obj)
+                diffs_map[f"{va}->{vb}"] = slim_d
+                if va == prev_vnum and vb == latest_v:
+                    latest_diff = slim_d
 
     mermaid_script_tag = ""
     if any_mermaid:
@@ -1609,7 +1751,6 @@ def render_bundle_view_html(
         "patch_schema": patch_schema,
         "demo_mode": bool(demo_mode),
         "locale": eff_locale,
-        "i18n": tr,
         "i18n_bundles": get_all_bundles(),
         "bridge_token_header": token_header,
         "bridge_meta_prefix": meta_prefix,
@@ -1627,6 +1768,7 @@ def render_bundle_view_html(
         "applied_event_uids": _collect_event_uids(comments_obj),
         "versions": compiled_versions,
         "older_versions": older_versions,
+        "diffs": diffs_map,
         "latest_diff": latest_diff,
     }
 
@@ -1636,10 +1778,21 @@ def render_bundle_view_html(
         or meta.get("slug")
         or "Agents Reports"
     )
+    tldr_noscript = "".join(
+        f"<li>{html_lib.escape(str(item))}</li>"
+        for item in (latest_v_obj.get("frontmatter", {}).get("tldr") or [])[:5]
+    )
+    headings_noscript = "".join(
+        f'<li id="{html_lib.escape(str(h.get("id") or ""))}">{html_lib.escape(str(h.get("text") or ""))}</li>'
+        for h in (latest_v_obj.get("headings") or [])
+        if h.get("id")
+    )
     noscript_fallback = (
         f'<noscript><article class="a2ui-block spec-body">'
         f"<h1>{html_lib.escape(latest_title)}</h1>"
-        f"{latest_v_obj.get('body_html', '')}"
+        f"{f'<ul>{tldr_noscript}</ul>' if tldr_noscript else ''}"
+        f"{f'<nav><ul>{headings_noscript}</ul></nav>' if headings_noscript else ''}"
+        f'<p>Enable JavaScript to inspect the full interactive workbench, or open <a href="./v{latest_v}/report.md">v{latest_v}/report.md</a>.</p>'
         f"</article></noscript>"
     )
     agent_options_html = "".join(
@@ -1648,7 +1801,7 @@ def render_bundle_view_html(
     )
 
     shared_css = _read_asset("shared.css")
-    view_js = _read_asset("view.js")
+    view_js = _read_asset("ar_shell.js") + "\n" + _read_asset("view.js")
     tpl_nonce = secrets.token_hex(12)
     asset_marker = f"__AR_ASSET_POOL_{tpl_nonce}__"
     baked_marker = f"__AR_BAKED_STATE_{tpl_nonce}__"
@@ -2006,14 +2159,13 @@ def render_standalone_md_html(
         "headings": compiled["headings"],
         "isPinned": bool(is_pinned),
         "locale": eff_locale,
-        "i18n": tr,
         "i18n_bundles": get_all_bundles(),
         "bridgeTokenHeader": getattr(eff_hooks, "token_header", "X-AR-Token") or "X-AR-Token",
         "bridgeMetaPrefix": getattr(eff_hooks, "meta_prefix", "ar") or "ar",
     }
 
     shared_css = _read_asset("shared.css")
-    md_editor_js = _read_asset("md_editor.js")
+    md_editor_js = _read_asset("ar_shell.js") + "\n" + _read_asset("md_editor.js")
     md_cfg_marker = f"__AR_MD_CONFIG_{secrets.token_hex(12)}__"
 
     md_html = f"""<!DOCTYPE html>
@@ -2146,7 +2298,7 @@ def _build_bundle_catalog_entry(
     latest = int(meta.get("latest") or 1)
     v_md = bdir / f"v{latest}" / "report.md"
     fm, _ = (
-        parse_frontmatter(v_md.read_text(encoding="utf-8"))
+        parse_frontmatter(_read_frontmatter_header(v_md))
         if v_md.is_file()
         else ({"title": meta.get("slug", bid), "tldr": []}, "")
     )
@@ -2236,6 +2388,7 @@ def _shelf_rev_tag(locale: str, meta_prefix: str, window_prefix: str) -> str:
     h = hashlib.sha256()
     for part in (
         _read_asset("shared.css"),
+        _read_asset("ar_shell.js"),
         _read_asset("shelf.js"),
         json.dumps(get_all_bundles(), sort_keys=True, ensure_ascii=False),
         locale,
@@ -2255,11 +2408,10 @@ def _render_shelf_index_html(
 ) -> str:
     tr = get_strings(locale)
     shared_css = _read_asset("shared.css")
-    shelf_js = _read_asset("shelf.js")
+    shelf_js = _read_asset("ar_shell.js") + "\n" + _read_asset("shelf.js")
     rev_tag = _shelf_rev_tag(tr["lang"], meta_prefix, window_prefix)
     shelf_cfg = {
         "locale": tr["lang"],
-        "i18n": tr,
         "i18n_bundles": get_all_bundles(),
         "bridgeMetaPrefix": meta_prefix,
         "bridgeWindowPrefix": window_prefix,

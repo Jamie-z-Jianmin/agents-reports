@@ -1,40 +1,8 @@
 (() => {
   "use strict";
-  const _readJsonScript = (id, fallback) => {
-    const node = document.getElementById(id);
-    if (node && node.textContent) {
-      try { return JSON.parse(node.textContent); } catch (_) {}
-    }
-    return fallback;
-  };
-  const CFG = _readJsonScript("ar-md-config", window.__AR_MD_CONFIG__ || {});
-  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
-  const LOCALE_KEY = "ar-locale";
+  const S = window.__AR_SHELL__;
+  const CFG = S.readJsonScript("ar-md-config", window.__AR_MD_CONFIG__ || {});
   const I18N_BUNDLES = CFG.i18n_bundles || {};
-  let curLocale = CFG.locale || "en";
-  try {
-    const savedLoc = localStorage.getItem(LOCALE_KEY);
-    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
-  } catch (_) {}
-  const tr = (k, fb) => {
-    const dict = I18N_BUNDLES[curLocale] || CFG.i18n || {};
-    return dict[k] || fb;
-  };
-  const applyStaticI18n = () => {
-    document.documentElement.lang = tr("lang", curLocale);
-    document.querySelectorAll("[data-i18n]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n"), "");
-      if (val) n.textContent = val;
-    });
-    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-title"), "");
-      if (val) n.title = val;
-    });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
-      if (val) n.placeholder = val;
-    });
-  };
   const TOKEN_HEADER = CFG.bridgeTokenHeader || "X-AR-Token";
   const META_PREFIX = CFG.bridgeMetaPrefix || "ar";
   const metaTok = document.querySelector(`meta[name="${META_PREFIX}-bridge-token"]`) || document.querySelector('meta[name="ar-bridge-token"]');
@@ -45,102 +13,40 @@
   const apiBase = isHttp ? "" : (bridgePort ? `http://127.0.0.1:${bridgePort}` : "");
   const canEdit = Boolean(bridgeToken && (isHttp || bridgePort));
 
-  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const toast = document.getElementById("toast");
-  let toastTimer = null;
-  const showToast = (msg) => {
-    if (!toast) return;
-    toast.textContent = msg;
-    toast.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.classList.remove("show"), 2200);
-  };
+  const { esc } = S;
+  const showToast = S.createToast(document.getElementById("toast"), 2200);
+  let themeCtrl = null;
+  const i18nCtrl = S.createI18n({
+    bundles: I18N_BUNDLES,
+    fallbackDict: CFG.i18n || {},
+    defaultLocale: CFG.locale || "en",
+    btn: document.getElementById("btn-lang-toggle"),
+    onChange: () => {
+      if (themeCtrl) themeCtrl.syncThemeTitle();
+      if (typeof syncPinBtn === "function") syncPinBtn();
+      if (typeof renderToc === "function") renderToc();
+      const tabLbl = document.getElementById("lbl-recent-tab");
+      if (tabLbl) tabLbl.textContent = recentDocsCache.length ? `${tr("recent", "Recent")} (${recentDocsCache.length})` : tr("recent", "Recent");
+      const recInp = document.getElementById("md-recent-search");
+      if (typeof renderRecentList === "function") renderRecentList(recInp ? recInp.value : "");
+    }
+  });
+  const { tr, applyStaticI18n } = i18nCtrl;
 
-  const TKEY = "ar-color-scheme";
   const FKEY = "ar-font-scale";
   const WKEY = "ar-wide-reading";
   const SKEY = "ar-tree-collapsed";
-  const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeBtn = document.getElementById("btn-theme-toggle");
-  const getEffectiveTheme = () => {
-    const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    return (metaScheme && (metaScheme.content === "dark" || metaScheme.content === "light")) ? metaScheme.content : sys;
-  };
-  const syncThemeTitle = () => {
-    if (themeBtn) themeBtn.title = getEffectiveTheme() === "dark" ? "Switch to light theme" : "Switch to dark theme";
-  };
-  syncThemeTitle();
-
-  const renderMermaidBlocks = async () => {
-    const nodes = Array.from(document.querySelectorAll("#md-spec-body .mermaid"));
-    if (!nodes.length || typeof window.mermaid === "undefined") return;
-    const dark = getEffectiveTheme() === "dark";
-    nodes.forEach((el) => {
-      if (typeof el._mermaidSrc !== "string") el._mermaidSrc = el.textContent || "";
-      el.removeAttribute("data-processed");
-      el.textContent = el._mermaidSrc;
-    });
-    const resolveColor = (cssVar) => {
-      const probe = document.createElement("span");
-      probe.style.color = `var(${cssVar})`;
-      document.body.appendChild(probe);
-      const val = getComputedStyle(probe).color;
-      probe.remove();
-      return val;
-    };
-    window.mermaid.initialize({
-      startOnLoad: false,
-      theme: "base",
-      themeVariables: {
-        darkMode: dark,
-        background: resolveColor("--bg-surface"),
-        primaryColor: resolveColor("--bg-subtle"),
-        primaryTextColor: resolveColor("--text-primary"),
-        primaryBorderColor: resolveColor("--border-strong"),
-        lineColor: resolveColor("--accent-pin"),
-        secondaryColor: resolveColor("--bg-canvas"),
-        tertiaryColor: resolveColor("--bg-hover"),
-        edgeLabelBackground: resolveColor("--bg-surface"),
-        textColor: resolveColor("--text-primary"),
-        nodeTextColor: resolveColor("--ink-heading"),
-        fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif'
-      },
-      securityLevel: "strict"
-    });
-    try {
-      if (typeof window.mermaid.run === "function") await window.mermaid.run({ nodes });
-      else if (typeof window.mermaid.init === "function") window.mermaid.init(undefined, nodes);
-    } catch (_) {}
-  };
-
-  if (themeBtn) {
-    themeBtn.addEventListener("click", () => {
-      const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-      let curSt = null;
-      try { curSt = localStorage.getItem(TKEY); } catch (_) {}
-      const next = (curSt || sys) === "dark" ? "light" : "dark";
-      if (next === sys) {
-        try { localStorage.removeItem(TKEY); } catch (_) {}
-        metaScheme.content = "light dark";
-      } else {
-        try { localStorage.setItem(TKEY, next); } catch (_) {}
-        metaScheme.content = next;
-      }
-      syncThemeTitle();
-      renderMermaidBlocks();
-    });
-  }
-  window.addEventListener("storage", (ev) => {
-    if (ev.key === TKEY) {
-      metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
-      syncThemeTitle();
-      renderMermaidBlocks();
-    }
+  const renderMermaidBlocks = () => S.renderMermaidBlocks({
+    root: document,
+    selector: "#md-spec-body .mermaid",
+    getEffectiveTheme: () => (themeCtrl ? themeCtrl.getEffectiveTheme() : "light"),
+    tr
   });
-  const _mqlDarkMd = window.matchMedia("(prefers-color-scheme: dark)");
-  if (_mqlDarkMd && typeof _mqlDarkMd.addEventListener === "function") {
-    _mqlDarkMd.addEventListener("change", () => { syncThemeTitle(); renderMermaidBlocks(); });
-  }
+  themeCtrl = S.createTheme({
+    btn: document.getElementById("btn-theme-toggle"),
+    tr,
+    onChange: () => renderMermaidBlocks()
+  });
 
   const SCALES = [0.92, 1, 1.08, 1.16];
   const applyScale = (val) => {
@@ -555,92 +461,21 @@
     else if (e.key === "-") { e.preventDefault(); stepScale(-1); }
   });
 
-  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
-  function initMdSseBus() {
-    if (!isHttp || !bridgeToken || typeof EventSource === "undefined") return;
-    const isDormant = () => {
-      try {
-        const obj = JSON.parse(localStorage.getItem(SSE_DORMANT_KEY) || "null");
-        return Boolean(obj && obj.origin === location.origin && obj.token === bridgeToken);
-      } catch (_) { return false; }
-    };
-    const markDormant = () => {
-      try { localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: bridgeToken, ts: Date.now() })); } catch (_) {}
-    };
-    if (isDormant()) return;
-    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
-    let isUnloading = false;
-    const onBus = (type, payload) => {
-      if (type === "md_updated" && payload && payload.path === CFG.path && !isDirty && !document.body.classList.contains("md-editing")) {
-        isUnloading = true;
-        window.location.reload();
-      }
-    };
-    if (bc) bc.onmessage = (ev) => { if (ev.data && ev.data.type) onBus(ev.data.type, ev.data.payload); };
-    const runLeader = () => new Promise((resolve) => {
-      if (isDormant()) { resolve(); return; }
-      const es = new EventSource("/api/events");
-      let closed = false;
-      const done = (dormant, reason) => {
-        if (closed) return;
-        closed = true;
-        try { es.close(); } catch (_) {}
-        if (dormant) {
-          markDormant();
-          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: bridgeToken } });
+  let mdSseBus = null;
+  if (isHttp && bridgeToken) {
+    mdSseBus = S.initSseBus({
+      token: bridgeToken,
+      events: ["md_updated"],
+      onEvent: (type, payload) => {
+        if (type === "md_updated" && payload && payload.path === CFG.path && !isDirty && !document.body.classList.contains("md-editing")) {
+          if (mdSseBus) mdSseBus.markUnloading();
+          window.location.reload();
         }
-        resolve();
-      };
-      const markUnloading = () => { isUnloading = true; done(false); };
-      window.addEventListener("beforeunload", markUnloading, { once: true });
-      window.addEventListener("pagehide", markUnloading, { once: true });
-      es.addEventListener("md_updated", (e) => {
-        let data = {};
-        try { data = JSON.parse(e.data || "{}"); } catch (_) {}
-        onBus("md_updated", data);
-        if (bc) bc.postMessage({ type: "md_updated", payload: data });
-      });
-      es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => done(false, "evicted"));
-      es.onerror = () => {
-        if (isUnloading) { done(false); return; }
-        fetch("/api/health", { cache: "no-store" })
-          .then((res) => done(!res.ok, res.ok ? "transient" : "idle-shutdown"))
-          .catch(() => done(true, "idle-shutdown"));
-      };
-    });
-    if (navigator.locks && typeof navigator.locks.request === "function") {
-      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
-    } else {
-      runLeader();
-    }
-  }
-
-  const langBtn = document.getElementById("btn-lang-toggle");
-  const setLocale = (loc, persist) => {
-    if (!I18N_BUNDLES[loc]) return;
-    curLocale = loc;
-    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
-    applyStaticI18n();
-    syncThemeTitle();
-    syncPinBtn();
-    renderToc();
-    const tabLbl = document.getElementById("lbl-recent-tab");
-    if (tabLbl) tabLbl.textContent = recentDocsCache.length ? `${tr("recent", "Recent")} (${recentDocsCache.length})` : tr("recent", "Recent");
-    const recInp = document.getElementById("md-recent-search");
-    renderRecentList(recInp ? recInp.value : "");
-  };
-  if (langBtn) {
-    langBtn.addEventListener("click", () => {
-      const idx = LOCALE_ORDER.indexOf(curLocale);
-      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
+      },
+      probeHealth: () => fetch("/api/health", { cache: "no-store" }).then((r) => r.ok)
     });
   }
-  window.addEventListener("storage", (ev) => {
-    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); }
-  });
 
   applyStaticI18n();
   renderMermaidBlocks();
-  initMdSseBus();
 })();

@@ -1,41 +1,22 @@
 (() => {
   "use strict";
-  const _readJsonScript = (id, fallback) => {
-    const node = document.getElementById(id);
-    if (node && node.textContent) {
-      try { return JSON.parse(node.textContent); } catch (_) {}
-    }
-    return fallback;
-  };
-  const BAKED = _readJsonScript("ar-baked-state", window.__BAKED_STATE__);
-  const POOL = _readJsonScript("ar-asset-pool", window.__ASSET_POOL__ || {});
-  const LOCALE_ORDER = ["zh-Hant", "zh-Hans", "en"];
-  const LOCALE_KEY = "ar-locale";
+  const S = window.__AR_SHELL__;
+  const BAKED = S.readJsonScript("ar-baked-state", window.__BAKED_STATE__);
+  const POOL = S.readJsonScript("ar-asset-pool", window.__ASSET_POOL__ || {});
   const I18N_BUNDLES = (BAKED && BAKED.i18n_bundles) || {};
-  let curLocale = (BAKED && BAKED.locale) || "en";
-  try {
-    const savedLoc = localStorage.getItem(LOCALE_KEY);
-    if (savedLoc && I18N_BUNDLES[savedLoc]) curLocale = savedLoc;
-  } catch (_) {}
-  const tr = (k, fb) => {
-    const dict = I18N_BUNDLES[curLocale] || (BAKED && BAKED.i18n) || {};
-    return dict[k] || fb;
-  };
-  const applyStaticI18n = () => {
-    document.documentElement.lang = tr("lang", curLocale);
-    document.querySelectorAll("[data-i18n]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n"), "");
-      if (val) n.textContent = val;
-    });
-    document.querySelectorAll("[data-i18n-title]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-title"), "");
-      if (val) n.title = val;
-    });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach((n) => {
-      const val = tr(n.getAttribute("data-i18n-placeholder"), "");
-      if (val) n.placeholder = val;
-    });
-  };
+  let themeCtrl = null;
+  let onLocaleRefresh = null;
+  const i18nCtrl = S.createI18n({
+    bundles: I18N_BUNDLES,
+    fallbackDict: (BAKED && BAKED.i18n) || {},
+    defaultLocale: (BAKED && BAKED.locale) || "en",
+    btn: document.getElementById("btn-lang-toggle"),
+    onChange: () => {
+      if (themeCtrl) themeCtrl.syncThemeTitle();
+      if (typeof onLocaleRefresh === "function") onLocaleRefresh();
+    }
+  });
+  const { tr, applyStaticI18n } = i18nCtrl;
   const TOKEN_HEADER = (BAKED && BAKED.bridge_token_header) || "X-AR-Token";
   const META_PREFIX = (BAKED && BAKED.bridge_meta_prefix) || "ar";
   const META = BAKED.meta;
@@ -47,23 +28,12 @@
   const COMPOSER_DRAFT_KEY = "ar-composer::" + BUNDLE_ID;
   const OPENED_KEY = "ar-opened-versions";
   const STJ_KEY = "ar-stj::" + BUNDLE_ID + "::v" + META.latest;
-  const SSE_DORMANT_KEY = "ar-sse-dormant-origin";
   const APPLIED = new Set(BAKED.applied_event_uids || []);
 
   const clone = (x) => JSON.parse(JSON.stringify(x));
   const nowIso = () => new Date().toISOString();
   const mkUid = (actor) => nowIso().replace(/[-:.]/g, "").slice(0, 15) + "Z-" + actor + "-" + Math.random().toString(16).slice(2, 6);
-  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const safeNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-  const fmtDateTime = (raw) => {
-    const s = String(raw || "").trim();
-    if (!s) return "";
-    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
-    if (m) return `${m[1]} ${m[2]}`;
-    const d = s.match(/^(\d{4}-\d{2}-\d{2})/);
-    return d ? d[1] : s;
-  };
-  const shortWs = (ws) => String(ws || "").replace(/^~\/projects\//i, "");
+  const { esc, safeNum, fmtDateTime, shortWs } = S;
 
   const renderInlineMd = (raw) => {
     const codes = [];
@@ -403,13 +373,7 @@
   };
   applyReadingPrefs();
 
-  let toastTimer = null;
-  const showToast = (msg) => {
-    el.toast.textContent = msg;
-    el.toast.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.toast.classList.remove("show"), 2600);
-  };
+  const showToast = S.createToast(el.toast, 2600);
 
   const buildPatchName = () => `__ar_patch__${META.project}__${META.date}_${META.slug}.json`;
   const buildPatchObj = () => ({
@@ -684,122 +648,32 @@
   }
 
   const normStr = (s) => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
-  const trigramSet = (s) => {
-    const t = normStr(s);
-    const set = new Set();
-    if (!t) return set;
-    if (t.length < 3) { set.add(t); return set; }
-    for (let i = 0; i <= t.length - 3; i++) set.add(t.slice(i, i + 3));
-    return set;
-  };
-  const trigramJaccard = (a, b) => {
-    const ta = trigramSet(a), tb = trigramSet(b);
-    if (!ta.size && !tb.size) return 1.0;
-    if (!ta.size || !tb.size) return 0.0;
-    let inter = 0;
-    for (const x of ta) { if (tb.has(x)) inter++; }
-    const union = ta.size + tb.size - inter;
-    return union ? inter / union : 0.0;
-  };
-  const computeBlocksDiff = (oldBlocks, newBlocks, annIds, annQuotes) => {
-    const oldL = oldBlocks || [], newL = newBlocks || [];
-    const matchedOld = new Map();
-    const usedNew = new Set();
-    const newByDec = new Map(), newById = new Map();
-    newL.forEach((nb, ni) => {
-      if (nb.decision_id) newByDec.set(String(nb.decision_id), ni);
-      if (nb.block_id && !newById.has(String(nb.block_id))) newById.set(String(nb.block_id), ni);
-    });
-    oldL.forEach((ob, oi) => {
-      const did = String(ob.decision_id || "");
-      if (did && newByDec.has(did) && !usedNew.has(newByDec.get(did))) {
-        const ni = newByDec.get(did);
-        matchedOld.set(oi, { ni, status: ob.norm_hash === newL[ni].norm_hash ? "unchanged" : "modified", score: 1.0 });
-        usedNew.add(ni);
-        return;
-      }
-      const bid = String(ob.block_id || "");
-      if (bid && newById.has(bid) && !usedNew.has(newById.get(bid))) {
-        const ni = newById.get(bid);
-        const nb = newL[ni];
-        const sameTitle = Boolean(normStr(ob.title) && normStr(ob.title) === normStr(nb.title));
-        const sim = trigramJaccard(`${ob.title || ""}\n${ob.text || ""}`, `${nb.title || ""}\n${nb.text || ""}`);
-        if (ob.norm_hash === nb.norm_hash || bid === "blk-tldr" || bid === "blk-decisions" || sameTitle || !bid.startsWith("blk-sec-") || sim >= 0.25) {
-          const st = ob.norm_hash === nb.norm_hash ? "unchanged" : "modified";
-          matchedOld.set(oi, { ni, status: st, score: st === "unchanged" ? 1.0 : Number(sim.toFixed(3)) });
-          usedNew.add(ni);
-        }
-      }
-    });
-    oldL.forEach((ob, oi) => {
-      if (matchedOld.has(oi) || !ob.norm_hash) return;
-      const ni = newL.findIndex((nb, idx) => !usedNew.has(idx) && nb.norm_hash === ob.norm_hash);
-      if (ni >= 0) { matchedOld.set(oi, { ni, status: "unchanged", score: 1.0 }); usedNew.add(ni); }
-    });
-    const cands = [];
-    oldL.forEach((ob, oi) => {
-      if (matchedOld.has(oi)) return;
-      const oFull = `${ob.title || ""}\n${ob.text || ""}`, oBody = String(ob.text || "");
-      newL.forEach((nb, ni) => {
-        if (usedNew.has(ni)) return;
-        if (ob.kind === "decision" && nb.kind !== "decision") return;
-        const sc = Math.max(trigramJaccard(oFull, `${nb.title || ""}\n${nb.text || ""}`), trigramJaccard(oBody, String(nb.text || "")));
-        if (sc >= 0.50) cands.push({ oi, ni, sc });
-      });
-    });
-    cands.sort((a, b) => b.sc - a.sc || a.oi - b.oi);
-    const chosen = [];
-    for (const c of cands) {
-      if (matchedOld.has(c.oi) || usedNew.has(c.ni)) continue;
-      if (chosen.some((x) => (x.oi < c.oi && x.ni > c.ni) || (x.oi > c.oi && x.ni < c.ni))) continue;
-      chosen.push(c);
-      matchedOld.set(c.oi, { ni: c.ni, status: "modified", score: Number(c.sc.toFixed(3)) });
-      usedNew.add(c.ni);
-    }
-    const newFullNorm = normStr(newL.map((b) => `${b.title || ""}\n${b.text || ""}`).join("\n"));
-    const counts = { unchanged: 0, modified: 0, added: 0, removed: 0, gone: 0 };
-    const items = [];
+  const resolveDiffData = (fV, tV, annIds, annQuotes, newVObj) => {
+    const key = `${fV}->${tV}`;
+    const pre = (BAKED.diffs && BAKED.diffs[key])
+      || (BAKED.latest_diff && BAKED.latest_diff.from_v === fV && BAKED.latest_diff.to_v === tV ? BAKED.latest_diff : null);
+    if (!pre) return { counts: { unchanged: 0, modified: 0, added: 0, removed: 0, gone: 0 }, items: [], gone_blocks: [] };
+    if (!state.pendingEventUids.length && !state.marks.length) return pre;
+    const newFullNorm = normStr((newVObj && (newVObj.report_md || newVObj.body_html)) || "");
+    const counts = { ...(pre.counts || { unchanged: 0, modified: 0, added: 0, removed: 0, gone: 0 }), gone: 0 };
     const gone_blocks = [];
-    oldL.forEach((ob, oi) => {
-      if (matchedOld.has(oi)) {
-        const m = matchedOld.get(oi);
-        const nb = newL[m.ni];
-        counts[m.status]++;
-        items.push({
-          status: m.status, score: m.score, old_block_id: ob.block_id, new_block_id: nb.block_id,
-          kind: nb.kind || ob.kind, old_title: ob.title || "", new_title: nb.title || "",
-          old_text: ob.text || "", new_text: nb.text || "", gone: false
-        });
-      } else {
-        const bid = String(ob.block_id || "");
-        const isAnn = annIds.has(bid) || (ob.decision_id && annIds.has(`dec:${ob.decision_id}`));
-        const quotes = annQuotes.get(bid) || [];
-        const rescued = quotes.some((q) => {
-          const nq = normStr(q);
-          if (nq.length < 16) return false;
-          const first = newFullNorm.indexOf(nq);
-          return first >= 0 && newFullNorm.indexOf(nq, first + 1) < 0;
-        });
-        const isGone = Boolean(isAnn && !rescued);
-        counts.removed++;
-        const entry = {
-          status: "removed", score: 0, old_block_id: bid, new_block_id: null, kind: ob.kind,
-          old_title: ob.title || "", new_title: "", old_text: ob.text || "", new_text: "", gone: isGone
-        };
-        items.push(entry);
-        if (isGone) { counts.gone++; gone_blocks.push(entry); }
-      }
+    const items = (pre.items || []).map((it) => {
+      if (it.status !== "removed") return it;
+      const bid = String(it.old_block_id || "");
+      const isAnn = annIds.has(bid);
+      const quotes = annQuotes.get(bid) || [];
+      const rescued = quotes.some((q) => {
+        const nq = normStr(q);
+        if (nq.length < 16) return false;
+        const first = newFullNorm.indexOf(nq);
+        return first >= 0 && newFullNorm.indexOf(nq, first + 1) < 0;
+      });
+      const isGone = Boolean(it.gone || (isAnn && !rescued));
+      const next = isGone === it.gone ? it : { ...it, gone: isGone };
+      if (isGone) { counts.gone++; gone_blocks.push(next); }
+      return next;
     });
-    newL.forEach((nb, ni) => {
-      if (!usedNew.has(ni)) {
-        counts.added++;
-        items.push({
-          status: "added", score: 0, old_block_id: null, new_block_id: nb.block_id, kind: nb.kind,
-          old_title: "", new_title: nb.title || "", old_text: "", new_text: nb.text || "", gone: false
-        });
-      }
-    });
-    return { counts, items, gone_blocks };
+    return { ...pre, counts, items, gone_blocks };
   };
 
   function collectLiveAnnotations() {
@@ -920,9 +794,7 @@
       const oldV = BAKED.versions["v" + fV] || BAKED.versions["v" + prevNum];
       const newV = BAKED.versions["v" + tV] || BAKED.versions["v" + META.latest];
       const { annIds, annQuotes } = collectLiveAnnotations();
-      const diffData = (BAKED.latest_diff && BAKED.latest_diff.from_v === fV && BAKED.latest_diff.to_v === tV && !state.pendingEventUids.length)
-        ? BAKED.latest_diff
-        : computeBlocksDiff(oldV.blocks_ir || [], newV.blocks_ir || [], annIds, annQuotes);
+      const diffData = resolveDiffData(fV, tV, annIds, annQuotes, newV);
       const cnt = diffData.counts || { added: 0, modified: 0, unchanged: 0, removed: 0, gone: 0 };
       const vOpts = (selV) => vKeys.map((vk) => `<option value="${vk}" ${vk === selV ? "selected" : ""}>v${vk}</option>`).join("");
       const changedItems = (diffData.items || []).filter((it) => it.status !== "unchanged");
@@ -1171,23 +1043,22 @@
     return { segments, full };
   }
 
-  function highlightInContainers(containers, targetText, markId, prefix, suffix) {
+  function _matchInTextIndex(indexObj, targetText, prefix, suffix) {
     const normTarget = _normMarkWs(targetText).trim();
-    if (!normTarget) return false;
+    if (!normTarget || !indexObj || !indexObj.full) return null;
+    const { segments, full } = indexObj;
     const normPfx = _normMarkWs(prefix || "");
     const normSfx = _normMarkWs(suffix || "");
-    const { segments, full } = _collectNodesTextIndex(containers);
-    if (!full) return false;
     const positions = [];
     let pos = full.indexOf(normTarget);
     while (pos >= 0) {
       positions.push(pos);
       pos = full.indexOf(normTarget, pos + 1);
     }
-    if (!positions.length) return false;
+    if (!positions.length) return null;
     let idx = positions[0];
     if (positions.length > 1) {
-      if (!normPfx && !normSfx) return false;
+      if (!normPfx && !normSfx) return null;
       let bestScore = -1;
       let tieCount = 0;
       for (const p of positions) {
@@ -1212,31 +1083,21 @@
         else if (sc === bestScore) { tieCount += 1; }
       }
       // Strict zero-silent-mis-anchor invariant: reject zero-score or tied ambiguous duplicates
-      if (bestScore <= 0 || tieCount > 1) return false;
+      if (bestScore <= 0 || tieCount > 1) return null;
     }
     const endIdx = idx + normTarget.length;
     const hits = segments.filter((s) => s.end > idx && s.start < endIdx);
-    if (!hits.length) return false;
-    // Do not jump or corrupt already-marked overlapping ranges; surface explicitly as detached
-    if (hits.some((s) => s.insideMark)) return false;
-    for (let i = hits.length - 1; i >= 0; i--) {
-      const seg = hits[i];
+    if (!hits.length || hits.some((s) => s.insideMark)) return null;
+    const slices = [];
+    for (const seg of hits) {
       const nStart = Math.max(0, idx - seg.start);
       const nEnd = Math.min(seg.map.length, endIdx - seg.start);
       if (nEnd <= nStart) continue;
       const sOff = seg.map[nStart];
       const eOff = nEnd < seg.map.length ? seg.map[nEnd] : seg.rawLen;
-      if (eOff <= sOff) continue;
-      const r = document.createRange();
-      r.setStart(seg.node, sOff);
-      r.setEnd(seg.node, eOff);
-      const mEl = document.createElement("mark");
-      mEl.className = "user-mark";
-      mEl.dataset.markId = markId;
-      mEl.title = "Click to comment or remove highlight";
-      try { r.surroundContents(mEl); } catch (_) {}
+      if (eOff > sOff) slices.push({ node: seg.node, sOff, eOff });
     }
-    return true;
+    return slices.length ? slices : null;
   }
 
   function findBlockContainers(blockId) {
@@ -1262,22 +1123,58 @@
       if (slot) slot.innerHTML = "";
       return;
     }
+    // Single-pass index cache: build per-block & surface-wide text indexes at most once per render
+    const blockIdxCache = new Map();
+    let surfaceIdx = null;
+    const getBlockIdx = (bid) => {
+      if (!bid) return null;
+      if (!blockIdxCache.has(bid)) {
+        const blkNodes = findBlockContainers(bid);
+        blockIdxCache.set(bid, blkNodes.length ? _collectNodesTextIndex(blkNodes) : null);
+      }
+      return blockIdxCache.get(bid);
+    };
+    const getSurfaceIdx = () => {
+      if (surfaceIdx === null) surfaceIdx = _collectNodesTextIndex([el.surface]);
+      return surfaceIdx;
+    };
+    const nodeRanges = new Map();
+    const overlapsExisting = (slices) => slices.some(({ node, sOff, eOff }) => {
+      const arr = nodeRanges.get(node);
+      return Boolean(arr && arr.some((r) => sOff < r.eOff && eOff > r.sOff));
+    });
     for (const mk of state.marks) {
       const exact = mk.exact || mk.text || "";
       if (exact.length < 2) continue;
       const pfx = mk.prefix || "";
       const sfx = mk.suffix || "";
-      let placed = false;
-      const blkNodes = findBlockContainers(mk.block_id);
-      // Tier 1: unified block container search with strict disambiguation (zero sibling mis-anchor)
-      if (blkNodes.length) {
-        placed = highlightInContainers(blkNodes, exact, mk.id, pfx, sfx);
+      let slices = null;
+      const bIdx = getBlockIdx(mk.block_id);
+      if (bIdx) slices = _matchInTextIndex(bIdx, exact, pfx, sfx);
+      if (!slices) slices = _matchInTextIndex(getSurfaceIdx(), exact, pfx, sfx);
+      if (!slices || overlapsExisting(slices)) {
+        state.orphanedMarks.push(mk);
+        continue;
       }
-      // Tier 2: document-wide strict unique/context-disambiguated fallback
-      if (!placed) {
-        placed = highlightInContainers([el.surface], exact, mk.id, pfx, sfx);
+      for (const sl of slices) {
+        let arr = nodeRanges.get(sl.node);
+        if (!arr) { arr = []; nodeRanges.set(sl.node, arr); }
+        arr.push({ sOff: sl.sOff, eOff: sl.eOff, markId: mk.id });
       }
-      if (!placed) state.orphanedMarks.push(mk);
+    }
+    // Apply all accepted marks in reverse offset order per TextNode so offsets never shift
+    for (const [node, ranges] of nodeRanges.entries()) {
+      ranges.sort((a, b) => b.sOff - a.sOff);
+      for (const rg of ranges) {
+        const r = document.createRange();
+        r.setStart(node, rg.sOff);
+        r.setEnd(node, rg.eOff);
+        const mEl = document.createElement("mark");
+        mEl.className = "user-mark";
+        mEl.dataset.markId = rg.markId;
+        mEl.title = "Click to comment or remove highlight";
+        try { r.surroundContents(mEl); } catch (_) {}
+      }
     }
     if (slot) {
       if (!state.orphanedMarks.length) {
@@ -2044,123 +1941,34 @@
   el.btnFontInc.addEventListener("click", () => stepFontScale(1));
   el.btnLightboxZoom.addEventListener("click", () => { const o = ["fit", "100", "150"]; state.lightboxZoom = o[(o.indexOf(state.lightboxZoom) + 1) % o.length]; renderLightboxStage(); });
 
-  const metaScheme = document.querySelector('meta[name="color-scheme"]');
-  const themeBtn = document.getElementById("btn-theme-toggle");
-  const getEffectiveTheme = () => {
-    const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    return (metaScheme && (metaScheme.content === "dark" || metaScheme.content === "light")) ? metaScheme.content : sys;
-  };
-  const syncThemeTitle = () => {
-    const cur = getEffectiveTheme();
-    themeBtn.title = cur === "dark" ? tr("theme_to_light", "Switch to light theme") : tr("theme_to_dark", "Switch to dark theme");
-  };
-  syncThemeTitle();
-
   let mermaidVendorFailed = false;
-  const renderMermaidFallback = (nodes) => {
-    nodes.forEach((node) => {
-      const src = typeof node._mermaidSrc === "string" ? node._mermaidSrc : (node.textContent || "");
-      node._mermaidSrc = src;
-      node.innerHTML = `<div class="comment-meta" style="margin-bottom:6px;">${esc(tr("mermaid_fallback", "Mermaid renderer unavailable; showing diagram source."))}</div><pre class="code-pre"><code>${esc(src)}</code></pre>`;
-    });
-  };
-  const renderMermaidBlocks = async () => {
-    const nodes = Array.from(el.surface.querySelectorAll(".mermaid"));
-    if (!nodes.length) return;
-    nodes.forEach((node) => {
-      if (typeof node._mermaidSrc !== "string") node._mermaidSrc = node.textContent || "";
-    });
-    if (typeof window.mermaid === "undefined") {
-      if (mermaidVendorFailed) renderMermaidFallback(nodes);
-      return;
-    }
-    const dark = getEffectiveTheme() === "dark";
-    nodes.forEach((node) => {
-      node.removeAttribute("data-processed");
-      node.textContent = node._mermaidSrc;
-    });
-    const resolveColor = (cssVar) => {
-      const probe = document.createElement("span");
-      probe.style.color = `var(${cssVar})`;
-      document.body.appendChild(probe);
-      const val = getComputedStyle(probe).color;
-      probe.remove();
-      return val;
-    };
-    window.mermaid.initialize({
-      startOnLoad: false,
-      theme: "base",
-      themeVariables: {
-        darkMode: dark,
-        background: resolveColor("--bg-surface"),
-        primaryColor: resolveColor("--bg-subtle"),
-        primaryTextColor: resolveColor("--text-primary"),
-        primaryBorderColor: resolveColor("--border-strong"),
-        lineColor: resolveColor("--accent-pin"),
-        secondaryColor: resolveColor("--bg-canvas"),
-        tertiaryColor: resolveColor("--bg-hover"),
-        edgeLabelBackground: resolveColor("--bg-surface"),
-        textColor: resolveColor("--text-primary"),
-        nodeTextColor: resolveColor("--ink-heading"),
-        fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Segoe UI", sans-serif'
-      },
-      securityLevel: "strict"
-    });
-    try {
-      if (typeof window.mermaid.run === "function") await window.mermaid.run({ nodes });
-      else if (typeof window.mermaid.init === "function") window.mermaid.init(undefined, nodes);
-    } catch (_) {
-      renderMermaidFallback(nodes);
-    }
-  };
+  const renderMermaidBlocks = () => S.renderMermaidBlocks({
+    root: el.surface,
+    selector: ".mermaid",
+    getEffectiveTheme: () => (themeCtrl ? themeCtrl.getEffectiveTheme() : "light"),
+    tr,
+    vendorFailed: mermaidVendorFailed
+  });
+  themeCtrl = S.createTheme({
+    btn: document.getElementById("btn-theme-toggle"),
+    tr,
+    onChange: () => renderMermaidBlocks()
+  });
   const mrmScript = document.querySelector('script[data-mermaid-vendor="1"]');
   if (mrmScript) {
     mrmScript.addEventListener("load", () => { renderMermaidBlocks(); });
     mrmScript.addEventListener("error", () => {
       mermaidVendorFailed = true;
-      renderMermaidFallback(Array.from(el.surface.querySelectorAll(".mermaid")));
+      S.renderMermaidFallback(Array.from(el.surface.querySelectorAll(".mermaid")), tr);
     });
   }
   const _origRenderSurface = renderSurface;
   const _renderAllWithMermaid = () => { _origRenderSurface(); renderComments(); renderMermaidBlocks(); };
-
-  themeBtn.addEventListener("click", () => {
-    const sys = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    let st = null; try { st = localStorage.getItem(TKEY); } catch (_) {}
-    const next = (st || sys) === "dark" ? "light" : "dark";
-    if (next === sys) { try { localStorage.removeItem(TKEY); } catch (_) {} metaScheme.content = "light dark"; }
-    else { try { localStorage.setItem(TKEY, next); } catch (_) {} metaScheme.content = next; }
-    syncThemeTitle();
-    renderMermaidBlocks();
-  });
-  const langBtn = document.getElementById("btn-lang-toggle");
-  const setLocale = (loc, persist) => {
-    if (!I18N_BUNDLES[loc]) return;
-    curLocale = loc;
-    if (persist) { try { localStorage.setItem(LOCALE_KEY, loc); } catch (_) {} }
-    applyStaticI18n();
-    syncThemeTitle();
+  onLocaleRefresh = () => {
     _renderAllWithMermaid();
     renderMultiSessionSidebar();
     if (el.lightbox && el.lightbox.open) renderLightboxStage();
   };
-  if (langBtn) {
-    langBtn.addEventListener("click", () => {
-      const idx = LOCALE_ORDER.indexOf(curLocale);
-      setLocale(LOCALE_ORDER[(idx + 1) % LOCALE_ORDER.length], true);
-    });
-  }
-  window.addEventListener("storage", (ev) => {
-    if (ev.key === LOCALE_KEY && ev.newValue && I18N_BUNDLES[ev.newValue]) { setLocale(ev.newValue, false); return; }
-    if (ev.key !== TKEY) return;
-    metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light") ? ev.newValue : "light dark";
-    syncThemeTitle();
-    renderMermaidBlocks();
-  });
-  const _mqlDark = window.matchMedia("(prefers-color-scheme: dark)");
-  if (_mqlDark && typeof _mqlDark.addEventListener === "function") {
-    _mqlDark.addEventListener("change", () => { syncThemeTitle(); renderMermaidBlocks(); });
-  }
   if (!("closedBy" in HTMLDialogElement.prototype)) {
     [el.inspector, el.lightbox].forEach((d) => d.addEventListener("click", (ev) => {
       if (ev.target !== d) return;
@@ -2190,91 +1998,41 @@
     }
   });
 
-  function isSseDormantForToken() {
-    if (state.sseDormant) return true;
-    try {
-      const raw = localStorage.getItem(SSE_DORMANT_KEY);
-      if (!raw) return false;
-      const obj = JSON.parse(raw);
-      return obj && obj.origin === location.origin && obj.token === BRIDGE_TOKEN;
-    } catch (_) { return false; }
-  }
-  function markSseDormantForToken() {
-    state.sseDormant = true;
-    state.sseActive = false;
-    try {
-      localStorage.setItem(SSE_DORMANT_KEY, JSON.stringify({ origin: location.origin, token: BRIDGE_TOKEN, ts: Date.now() }));
-    } catch (_) {}
-    const dlbl = document.getElementById("draft-status-label");
-    if (dlbl) dlbl.textContent = tr("bridge_dormant", "Bridge dormant");
-  }
-  function initLiveSseBus() {
-    if (!IS_BRIDGE || typeof EventSource === "undefined" || isSseDormantForToken()) return;
-    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
-    const handleEvent = (type, payload) => {
-      if (type === "idle-shutdown") {
-        if (!payload || !payload.token || payload.token === BRIDGE_TOKEN) markSseDormantForToken();
-        return;
-      }
-      if (type === "ready") { state.sseActive = true; return; }
-      if (type === "bundle_updated" && payload && payload.bundle_id === BUNDLE_ID && Number(payload.latest || 0) > Number(META.latest)) {
-        const hasTyped = (el.composerText && el.composerText.value.trim().length > 0) || state.pendingEventUids.length > 0;
-        if (!hasTyped) { showToast(`v${payload.latest} is ready, refreshing...`); setTimeout(() => location.reload(), 650); }
-        else { el.btnReload.textContent = `Load v${payload.latest}`; el.btnReload.style.display = ""; showToast(`v${payload.latest} is ready`); }
-      }
-    };
-    if (bc) bc.onmessage = (ev) => { if (ev.data) handleEvent(ev.data.type, ev.data.payload); };
-    const runLeader = () => new Promise((resolve) => {
-      if (isSseDormantForToken()) { resolve(); return; }
-      const es = new EventSource("/api/events");
-      let closed = false;
-      const closeAndRelease = (dormant, reason) => {
-        if (closed) return;
-        closed = true;
+  let viewSseBus = null;
+  if (IS_BRIDGE) {
+    viewSseBus = S.initSseBus({
+      token: BRIDGE_TOKEN,
+      events: ["ready", "bundle_updated", "shelf_updated"],
+      onDormant: () => {
+        state.sseDormant = true;
         state.sseActive = false;
-        try { es.close(); } catch (_) {}
-        if (dormant) {
-          markSseDormantForToken();
-          if (bc) bc.postMessage({ type: reason || "idle-shutdown", payload: { token: BRIDGE_TOKEN } });
+        const dlbl = document.getElementById("draft-status-label");
+        if (dlbl) dlbl.textContent = tr("bridge_dormant", "Bridge dormant");
+      },
+      onClose: () => { state.sseActive = false; },
+      onEvent: (type, payload) => {
+        if (type === "ready") { state.sseActive = true; return; }
+        if (type === "bundle_updated" && payload && payload.bundle_id === BUNDLE_ID && Number(payload.latest || 0) > Number(META.latest)) {
+          const hasTyped = (el.composerText && el.composerText.value.trim().length > 0) || state.pendingEventUids.length > 0;
+          if (!hasTyped) {
+            showToast(`v${payload.latest} is ready, refreshing...`);
+            setTimeout(() => { if (viewSseBus) viewSseBus.markUnloading(); location.reload(); }, 650);
+          } else {
+            el.btnReload.textContent = `Load v${payload.latest}`;
+            el.btnReload.style.display = "";
+            showToast(`v${payload.latest} is ready`);
+          }
         }
-        resolve();
-      };
-      const emit = (type, raw) => {
-        let data = {};
-        try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
-        handleEvent(type, data);
-        if (bc) bc.postMessage({ type, payload: data });
-      };
-      let isUnloading = false;
-      const markUnloading = () => { isUnloading = true; closeAndRelease(false); };
-      window.addEventListener("beforeunload", markUnloading, { once: true });
-      window.addEventListener("pagehide", markUnloading, { once: true });
-      es.addEventListener("ready", (e) => emit("ready", e.data));
-      es.addEventListener("bundle_updated", (e) => emit("bundle_updated", e.data));
-      es.addEventListener("shelf_updated", (e) => emit("shelf_updated", e.data));
-      es.addEventListener("idle-shutdown", () => closeAndRelease(true, "idle-shutdown"));
-      es.addEventListener("evicted", () => closeAndRelease(false, "evicted"));
-      es.onerror = () => {
-        if (isUnloading) { closeAndRelease(false); return; }
-        fetch("/api/health", { cache: "no-store" })
-          .then((res) => closeAndRelease(!res.ok, res.ok ? "transient" : "idle-shutdown"))
-          .catch(() => closeAndRelease(true, "idle-shutdown"));
-      };
+      },
+      probeHealth: () => fetch("/api/health", { cache: "no-store" }).then((r) => r.ok)
     });
-    if (navigator.locks && typeof navigator.locks.request === "function") {
-      navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
-    } else {
-      runLeader();
-    }
   }
 
   applyStaticI18n();
   _renderAllWithMermaid();
   initMultiSessionSidebar();
-  initLiveSseBus();
   const hadDraft = restoreComposerDraft();
   if (!hadDraft && window.matchMedia("(min-width: 1280px)").matches && isRailPinned()) {
     setRailOpen(true, false);
   }
-  window.addEventListener("DOMContentLoaded", () => { renderMermaidBlocks(); });
 })();

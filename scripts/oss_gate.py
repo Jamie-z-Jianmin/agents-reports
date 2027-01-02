@@ -94,9 +94,9 @@ RESIDUAL_RULES: List[Dict[str, object]] = [
         "id": "residual-shelf-fetch",
         "pattern": re.compile(r"\bfetch\s*\("),
         "exempt": [],
-        "only_paths": ("src/agents_reports/assets/shelf.js",),
+        "only_paths": ("src/agents_reports/assets/shelf.js", "src/agents_reports/assets/ar_shell.js"),
         "mask": [re.compile(r"//.*$")],
-        "message": "shelf.js (disk index.html) must remain zero-fetch for file:// purity",
+        "message": "shelf.js and ar_shell.js (disk index.html) must remain zero-fetch for file:// purity",
     },
 ]
 

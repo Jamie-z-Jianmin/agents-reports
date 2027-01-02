@@ -32,15 +32,23 @@ def _trigrams(raw: str) -> Set[str]:
     return {s[i : i + 3] for i in range(len(s) - 2)}
 
 
-def trigram_jaccard(a: str, b: str) -> float:
-    ta, tb = _trigrams(a), _trigrams(b)
+def _jaccard_sets(ta: Set[str], tb: Set[str], min_threshold: float = 0.0) -> float:
     if not ta and not tb:
         return 1.0
     if not ta or not tb:
         return 0.0
+    la, lb = len(ta), len(tb)
+    if min_threshold > 0.0:
+        min_l, max_l = (la, lb) if la <= lb else (lb, la)
+        if min_l < min_threshold * max_l:
+            return 0.0
     inter = len(ta & tb)
-    union = len(ta | tb)
+    union = la + lb - inter
     return inter / union if union else 0.0
+
+
+def trigram_jaccard(a: str, b: str) -> float:
+    return _jaccard_sets(_trigrams(a), _trigrams(b))
 
 
 def extract_blocks_ir(
@@ -178,33 +186,65 @@ def extract_blocks_ir(
 
 
 def _lcs_pairs(pairs: List[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
-    """Order-preserving max-weight matching between old indices and new indices (small N DP)."""
+    """Order-preserving max-weight matching between old and new indices in O(E log U) via Fenwick max tree."""
     if not pairs:
         return []
-    # Deduplicate by sorting old_idx asc, new_idx asc
     by_old: Dict[int, List[Tuple[int, float]]] = {}
+    ni_set: Set[int] = set()
     for oi, ni, score in pairs:
         by_old.setdefault(oi, []).append((ni, score))
-    olds = sorted(by_old.keys())
-    # Dynamic programming over (oi_pos, last_ni) keeping monotonic increasing new indices
-    dp: Dict[int, Tuple[float, List[Tuple[int, int, float]]]] = {-1: (0.0, [])}
-    for oi in olds:
-        nxt = dict(dp)
+        ni_set.add(ni)
+    sorted_nis = sorted(ni_set)
+    ni_rank = {ni: idx + 1 for idx, ni in enumerate(sorted_nis)}
+    size = len(sorted_nis)
+    # Fenwick tree storing (best_score, node_idx) for prefix ranks 1..r
+    bit_score = [0.0] * (size + 1)
+    bit_node = [-1] * (size + 1)
+
+    def _query(r: int) -> Tuple[float, int]:
+        best_s = 0.0
+        best_n = -1
+        while r > 0:
+            if bit_score[r] > best_s:
+                best_s = bit_score[r]
+                best_n = bit_node[r]
+            r -= r & -r
+        return best_s, best_n
+
+    def _update(r: int, score: float, node_id: int) -> None:
+        while r <= size:
+            if score > bit_score[r]:
+                bit_score[r] = score
+                bit_node[r] = node_id
+            r += r & -r
+
+    nodes: List[Tuple[int, int, float, int]] = []  # (oi, ni, sc, prev_node_idx)
+    overall_best_score = 0.0
+    overall_best_node = -1
+
+    for oi in sorted(by_old.keys()):
+        staged: List[Tuple[int, float, int]] = []
         for ni, sc in by_old[oi]:
-            best_prev_score = -1.0
-            best_prev_list: List[Tuple[int, int, float]] = []
-            for prev_ni, (pscore, plist) in dp.items():
-                if prev_ni < ni and pscore > best_prev_score:
-                    best_prev_score = pscore
-                    best_prev_list = plist
-            if best_prev_score >= 0.0:
-                cand_score = best_prev_score + sc
-                cur_at_ni = nxt.get(ni)
-                if cur_at_ni is None or cand_score > cur_at_ni[0]:
-                    nxt[ni] = (cand_score, best_prev_list + [(oi, ni, sc)])
-        dp = nxt
-    best = max(dp.values(), key=lambda x: x[0])
-    return best[1]
+            rk = ni_rank[ni]
+            prev_s, prev_n = _query(rk - 1)
+            cand_s = prev_s + sc
+            node_id = len(nodes)
+            nodes.append((oi, ni, sc, prev_n))
+            staged.append((rk, cand_s, node_id))
+            if cand_s > overall_best_score:
+                overall_best_score = cand_s
+                overall_best_node = node_id
+        for rk, cand_s, node_id in staged:
+            _update(rk, cand_s, node_id)
+
+    res: List[Tuple[int, int, float]] = []
+    cur = overall_best_node
+    while cur >= 0:
+        oi, ni, sc, prev_n = nodes[cur]
+        res.append((oi, ni, sc))
+        cur = prev_n
+    res.reverse()
+    return res
 
 
 def diff_blocks_ir(
@@ -252,15 +292,19 @@ def diff_blocks_ir(
         if bid and bid in new_by_id and new_by_id[bid] not in used_new:
             ni = new_by_id[bid]
             nb = new_list[ni]
+            # Pass-1a norm_hash short-circuit: skip trigram computation completely for identical blocks
+            if ob.get("norm_hash") and ob.get("norm_hash") == nb.get("norm_hash"):
+                matched_old[oi] = (ni, "unchanged", 1.0)
+                used_new.add(ni)
+                continue
             same_title = bool(_norm_text(str(ob.get("title") or "")) and _norm_text(str(ob.get("title") or "")) == _norm_text(str(nb.get("title") or "")))
             sim = trigram_jaccard(
                 f"{ob.get('title', '')}\n{ob.get('text', '')}",
                 f"{nb.get('title', '')}\n{nb.get('text', '')}",
             )
             is_positional = bid.startswith("blk-sec-")
-            if ob.get("norm_hash") == nb.get("norm_hash") or bid in ("blk-tldr", "blk-decisions") or same_title or not is_positional or sim >= 0.25:
-                st = "unchanged" if ob.get("norm_hash") == nb.get("norm_hash") else "modified"
-                matched_old[oi] = (ni, st, 1.0 if st == "unchanged" else round(sim, 3))
+            if bid in ("blk-tldr", "blk-decisions") or same_title or not is_positional or sim >= 0.25:
+                matched_old[oi] = (ni, "modified", round(sim, 3))
                 used_new.add(ni)
 
     # Pass 1b: exact norm_hash (handles renamed/moved headings with identical body)
@@ -279,21 +323,37 @@ def diff_blocks_ir(
             matched_old[oi] = (ni, "unchanged", 1.0)
             used_new.add(ni)
 
-    # Pass 2: fuzzy 3-gram Jaccard >= threshold + order-preserving LCS
+    # Pass 2: fuzzy 3-gram Jaccard >= threshold + order-preserving LCS (hoisted trigram sets)
+    unmatched_old = [oi for oi in range(len(old_list)) if oi not in matched_old]
+    unmatched_new = [ni for ni in range(len(new_list)) if ni not in used_new]
+    old_tg: Dict[int, Tuple[Set[str], Set[str]]] = {
+        oi: (
+            _trigrams(f"{old_list[oi].get('title', '')}\n{old_list[oi].get('text', '')}"),
+            _trigrams(str(old_list[oi].get("text") or "")),
+        )
+        for oi in unmatched_old
+    }
+    new_tg: Dict[int, Tuple[Set[str], Set[str]]] = {
+        ni: (
+            _trigrams(f"{new_list[ni].get('title', '')}\n{new_list[ni].get('text', '')}"),
+            _trigrams(str(new_list[ni].get("text") or "")),
+        )
+        for ni in unmatched_new
+    }
     fuzzy_cands: List[Tuple[int, int, float]] = []
-    for oi, ob in enumerate(old_list):
-        if oi in matched_old:
-            continue
-        o_full = f"{ob.get('title', '')}\n{ob.get('text', '')}"
-        o_body = str(ob.get("text") or "")
-        for ni, nb in enumerate(new_list):
-            if ni in used_new:
+    for oi in unmatched_old:
+        ob = old_list[oi]
+        o_is_dec = ob.get("kind") == "decision"
+        o_full_tg, o_body_tg = old_tg[oi]
+        for ni in unmatched_new:
+            nb = new_list[ni]
+            if o_is_dec and nb.get("kind") != "decision":
                 continue
-            if ob.get("kind") == "decision" and nb.get("kind") != "decision":
-                continue
-            n_full = f"{nb.get('title', '')}\n{nb.get('text', '')}"
-            n_body = str(nb.get("text") or "")
-            sc = max(trigram_jaccard(o_full, n_full), trigram_jaccard(o_body, n_body))
+            n_full_tg, n_body_tg = new_tg[ni]
+            sc = max(
+                _jaccard_sets(o_full_tg, n_full_tg, jaccard_threshold),
+                _jaccard_sets(o_body_tg, n_body_tg, jaccard_threshold),
+            )
             if sc >= jaccard_threshold:
                 fuzzy_cands.append((oi, ni, sc))
 
