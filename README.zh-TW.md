@@ -12,14 +12,14 @@
 
 `agents-reports` 將純文字 `report.md` 編譯為獨立可攜的 HTML 審閱工作台：
 
-- **不可變版本軌跡（`v1`, `v2`, `v3`, ...）與二階段 Block IR Diff**：支援任意 `vA -> vB` 語義差異比對、頁頂 `待覆核清單 (Still to Judge)` 追蹤上輪批注、書架 `新版 vN` 未讀徽章，以及 `sealed` / `voided` 封板防誤重編凍結。
+- **不可變版本軌跡（`v1`, `v2`, `v3`, ...）與原地核對 Diff**：二階段 Block IR Diff 搭配行級/中英詞級 `<del>`/`<ins>` 細粒度對照、`待覆核清單 (Still to Judge)` 展開原地比對並單擊 `驗證並結案 (Verify & Resolve)`、書架 `新版 vN` 未讀徽章，以及 `sealed` / `voided` 封板凍結。
 - **決策拍板卡與內嵌視覺元件**：支援 `:::decision`、`:::details`、`viz-bars`、`viz-flow`、`viz-compare` 與 `viz-ab`，並提供 `publish --strict` 圖片魔數/重複偵測與未決封板檢查。
-- **精準文字標記（W3C `TextQuoteSelector`）與燈箱標註**：螢光標記保存前後文錨點與脫鉤兜底橫幅；支援段落批注與圖片燈箱落針、框選、手繪圈選。
+- **精準文字標記（W3C `TextQuoteSelector`）、原生高亮與鍵盤流**：前後文錨點搭配 `CSS.highlights` 零孤兒重疊標記、窄螢幕自動摺疊目錄與行動端底部批注列、完整鍵盤審批（`J`/`K`、`N`/`P`、`R`、`F`、`1`..`9`、`?`、`Cmd+Enter`），以及圖片燈箱落針、框選、手繪圈選。
 - **繁 / 簡 / EN 三語言即時切換**：書架、報告頁與 `/md` 內建一鍵切換 `繁` / `简` / `EN`（零重載、跨分頁同步），亦支援 `--locale zh-Hant|zh-Hans|en`。
-- **零外洩單檔脫敏外發**：`agents-reports export <bundle> --standalone --redact` 產出單一 HTML（圖片內嵌、嚴格 SHA-256 `<meta>` CSP `connect-src 'none'`、自動剝離本機路徑與會話 ID）。
+- **零外洩單檔脫敏外發**：`agents-reports export <bundle> --standalone --redact` 產出單一 HTML（圖片內嵌、嚴格 SHA-256 `<meta>` CSP `connect-src 'none'`、匯出後 7 規則閉環防漏驗證）。
 - **雙運作模式**：
   1. **純靜態離線模式（`file://` 或 GitHub Pages）**：`index.html` 零 `fetch(`，離線即可檢閱並匯出可重播補丁 JSON。
-  2. **強化型 `127.0.0.1` 本地橋（`agents-reports serve`）**：單一 Leader SSE（`navigator.locks` + `BroadcastChannel`，避免 HTTP/1.1 6 連線死鎖與休眠後殭屍重連）、`client_send_id` 冪等落盤與離線 `review_patch.md` 收件匣、截圖貼附、`--on-submit` 安全回呼（`shell=False` + JSON `stdin`）與 `/md` 原地編輯。
+  2. **強化型 `127.0.0.1` 本地橋（`agents-reports serve`）**：單一 Leader SSE（`navigator.locks` + `BroadcastChannel`）、樂觀併發 `409 Conflict` 版本鎖（`expected_rev` / `expected_sha256`）、`client_send_id` 冪等落盤與離線 `review_patch.md` 收件匣、截圖貼附、`--on-submit` 安全回呼（`shell=False` + JSON `stdin`）、`status --json` 全域佇列查詢與 `/md` 原地編輯。
 - **跨平台與嚴格安全底座**：原生支援 macOS 與 Linux（Python `>= 3.10`），採 `markdown-it-py`、`Pygments`、`nh3` 白名單淨化與逐回應 SHA-256 `script-src` CSP（腳本零 `'unsafe-inline'`）。
 
 ---

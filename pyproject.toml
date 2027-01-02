@@ -43,6 +43,7 @@ thumbnails = [
 dev = [
   "pytest>=8.0",
   "Pillow>=10.0",
+  "hypothesis>=6.100",
 ]
 
 [project.scripts]

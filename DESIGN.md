@@ -49,16 +49,18 @@ Both themes share a single stylesheet (`src/agents_reports/assets/shared.css`) d
 All three surfaces share an identical three-zone architecture: edge-flush left navigation rail + inset rounded reading sheet + on-demand floating review sheet.
 
 1. **Left Rail (`236px`, collapsible with `T`)**
-   - Flush against `--bg-canvas` with no hard vertical divider; collapse state stored in `localStorage["ar-tree-collapsed"]`.
-   - Footer reading toolbar provides `A-`, `A+`, `Wide`, `Mark`, theme toggle, and `MD` / `Path` controls.
+   - Flush against `--bg-canvas` with no hard vertical divider; collapse state stored in `localStorage["ar-tree-collapsed"]`. Automatically collapses below `1520px` when the right review rail opens so the center prose column stays wide.
+   - Footer reading toolbar provides single-row `A-`, `A+`, `Wide`, `Mark`, and `MD` / `Path` controls; language (`EN`/`繁`/`简`) and theme toggles live in `.topbar-right` so they remain reachable when the sidebar is collapsed.
 2. **Center Reading Sheet (`20px` radius)**
    - Framed with `10px` breathing margin and `1px solid var(--border-subtle)`.
    - Compact `50px` top bar:
-     - `view.html`: expand-sidebar trigger (when collapsed), concise breadcrumb (`project > #session · vN`), version switcher (hidden for single-version reports), and `Review (N)` toggle.
-     - `index.html`: expand-sidebar trigger, left-aligned search pill (`Cmd+K`), active review pill, and theme toggle.
+     - `view.html`: expand-sidebar trigger (when collapsed), concise breadcrumb (`project > #session · vN`), version switcher (hidden for single-version reports), language & theme toggles, and `Review (N)` toggle.
+     - `index.html`: expand-sidebar trigger, left-aligned search pill (`Cmd+K`), active review pill, language toggle, and theme toggle.
 3. **Right Floating Review & Decisions Sheet (`348px`, on-demand)**
    - Collapsed by default to maximize reading focus; opens on clicking `Review`, clicking `+ Comment`, commenting on selected text, pressing `C`, or pinning across reports via `localStorage["ar-rail-pinned"]`.
+   - Tabbed into `Comments (N)` and `Decisions (M)` so open review threads stay immediately visible above the fold; `Still to Judge` rows expand Verify-in-Place inline diff hunks with atomic `Verify & Resolve`.
    - Fixed single-row header typography (`0.875rem` / `0.75rem`, decoupled from `--font-scale`) guarantees zero collision even at `116%` body font scaling.
+   - Overlapping or nested `TextQuoteSelector` marks render through the native CSS Custom Highlight API (`::highlight(ar-overlap-marks)`) with zero orphan loss, and mobile text selection uses a bottom-docked action bar (`.sel-popover.is-docked`).
 
 ---
 
@@ -78,4 +80,4 @@ All three surfaces share an identical three-zone architecture: edge-flush left n
   3. `Image` file picker button.
   4. `Capture` button (macOS only, backed by `/usr/sbin/screencapture -i -x`; automatically hidden on Linux).
 - **Quotas & Orphan Cleanup**: client downscales screenshots over `2048px`; server enforces magic-byte verification, `<= 6 MB` per file, max `20` attachments per bundle, and `DELETE /api/report/attachment` cleanup when draft chips are removed.
-- **Keyboard Labels**: all shortcut hints use plain ASCII (such as `Cmd+K`, `Cmd+V`, `Cmd+Shift+C`, `Esc`).
+- **Keyboard Labels & Review Loop**: all shortcut hints use plain ASCII (`J`/`K` blocks, `N`/`P` open comments, `R` verify & resolve, `F` follow-up, `1`..`9` decision pick, `?` help, `Esc` two-stage close, `Cmd+K`, `Cmd+V`, `Cmd+Enter` submit).

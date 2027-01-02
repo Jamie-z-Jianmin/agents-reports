@@ -12,14 +12,14 @@
 
 `agents-reports` 将纯文本 `report.md` 编译为独立便携的 HTML 审阅工作台：
 
-- **不可变版本轨迹（`v1`, `v2`, `v3`, ...）与二阶段 Block IR Diff**：支持任意 `vA -> vB` 语义差异对比、页顶 `待复核清单 (Still to Judge)` 追踪上轮批注、书架 `新版 vN` 未读徽章，以及 `sealed` / `voided` 封板防误重编冻结。
+- **不可变版本轨迹（`v1`, `v2`, `v3`, ...）与原地核对 Diff**：二阶段 Block IR Diff 搭配行级/中英词级 `<del>`/`<ins>` 细粒度对照、`待复核清单 (Still to Judge)` 展开原地比对并单击 `验证并结案 (Verify & Resolve)`、书架 `新版 vN` 未读徽章，以及 `sealed` / `voided` 封板冻结。
 - **决策拍板卡与内嵌视觉组件**：支持 `:::decision`、`:::details`、`viz-bars`、`viz-flow`、`viz-compare` 与 `viz-ab`，并提供 `publish --strict` 图片魔数/重复检测与未决封板拦截。
-- **精准文本标记（W3C `TextQuoteSelector`）与灯箱标注**：荧光标记保存前后文锚点与脱钩兜底横幅；支持段落批注与图片灯箱落针、框选、手绘圈选。
+- **精准文本标记（W3C `TextQuoteSelector`）、原生高亮与键盘流**：前后文锚点搭配 `CSS.highlights` 零孤儿重叠标记、窄屏自动折叠目录与移动端底部批注栏、完整键盘审批（`J`/`K`、`N`/`P`、`R`、`F`、`1`..`9`、`?`、`Cmd+Enter`），以及图片灯箱落针、框选、手绘圈选。
 - **繁 / 简 / EN 三语言实时切换**：书架、报告页与 `/md` 内置一键切换 `繁` / `简` / `EN`（零重载、跨标签页同步），也支持 `--locale zh-Hans|zh-Hant|en`。
-- **零外泄单文件脱敏导出**：`agents-reports export <bundle> --standalone --redact` 生成单一 HTML（图片内嵌、严格 SHA-256 `<meta>` CSP `connect-src 'none'`、自动剥离本地路径与会话 ID）。
+- **零外泄单文件脱敏导出**：`agents-reports export <bundle> --standalone --redact` 生成单一 HTML（图片内嵌、严格 SHA-256 `<meta>` CSP `connect-src 'none'`、导出后 7 规则闭环防漏验证）。
 - **双运行模式**：
   1. **纯静态离线模式（`file://` 或 GitHub Pages）**：`index.html` 零 `fetch(`，离线即可审阅并导出可重放补丁 JSON。
-  2. **强化型 `127.0.0.1` 本地桥（`agents-reports serve`）**：单一 Leader SSE（`navigator.locks` + `BroadcastChannel`，彻底规避 HTTP/1.1 6 连接死锁与休眠后僵尸重连）、`client_send_id` 幂等落盘与离线 `review_patch.md` 收件匣、截图贴附、`--on-submit` 安全回调（`shell=False` + JSON `stdin`）与 `/md` 原地编辑。
+  2. **强化型 `127.0.0.1` 本地桥（`agents-reports serve`）**：单一 Leader SSE（`navigator.locks` + `BroadcastChannel`）、乐观并发 `409 Conflict` 版本锁（`expected_rev` / `expected_sha256`）、`client_send_id` 幂等落盘与离线 `review_patch.md` 收件匣、截图贴附、`--on-submit` 安全回调（`shell=False` + JSON `stdin`）、`status --json` 全局队列查询与 `/md` 原地编辑。
 - **跨平台与严格安全底座**：原生支持 macOS 与 Linux（Python `>= 3.10`），以 `markdown-it-py`、`Pygments`、`nh3` 白名单净化与逐响应 SHA-256 `script-src` CSP（脚本零 `'unsafe-inline'`）为核心。
 
 ---
