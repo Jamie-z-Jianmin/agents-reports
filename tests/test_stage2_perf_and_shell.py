@@ -6,6 +6,8 @@ import re
 import time
 from pathlib import Path
 
+import pytest
+
 from agents_reports import bridge, compiler, diff_engine
 
 
@@ -73,7 +75,7 @@ def test_lcs_pairs_fenwick_matches_exact_order_preserving_weight() -> None:
     ]
     res = diff_engine._lcs_pairs(pairs)
     # Optimal chain: (0,0,0.6) -> (1,1,0.7) -> (2,2,0.8) -> (3,4,0.5) = 2.6
-    assert sum(sc for _, _, sc in res) == 2.6
+    assert sum(sc for _, _, sc in res) == pytest.approx(2.6)
     # Strictly increasing in both oi and ni
     assert all(res[i][0] < res[i + 1][0] and res[i][1] < res[i + 1][1] for i in range(len(res) - 1))
 

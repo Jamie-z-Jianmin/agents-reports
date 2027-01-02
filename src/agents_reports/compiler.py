@@ -3229,7 +3229,8 @@ def _shift_iso_to_pseudo_utc(ts_str: str) -> str:
     if not s:
         return ""
     try:
-        dt = datetime.fromisoformat(s)
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     except Exception:
         return s[:10]
