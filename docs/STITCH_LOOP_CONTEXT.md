@@ -15,21 +15,21 @@
   - **Static Offline Mode (`file://` & GitHub Pages `--demo`)**: `agents-reports publish` compiles `v<N>/report.md` into a self-contained Inset Rounded-Sheet `view.html` and updates the shelf `index.html` + `catalog.js` with zero network dependencies and zero `fetch(` calls on disk `index.html`.
   - **Progressive Local Bridge Mode (`agents-reports serve`)**: optional loopback-only HTTP server (`127.0.0.1` / `localhost` / `::1`) adding in-memory CSRF token injection, one-click review submission + async `--on-submit` hooks, screenshot upload/capture, single-leader SSE live reload, and allowlisted standalone Markdown editing (`/md`).
 - **Package Layout (`src/agents_reports/`)**:
-  - `cli.py` / `__main__.py`: CLI entrypoints (`init`, `publish`, `inspect`, `seal`, `reopen`, `void`, `rebuild-index`, `export`, `doctor`, `serve`, `fetch-mermaid`).
-  - `compiler.py`: Frontmatter + directive (`viz-*`, `:::decision`, `:::details`) preprocessing, HTML compilation, dual-layer non-nested POSIX locks (`bundle_lock`, `catalog_lock`), incremental `update_catalog_entry()`, `ingest_downloads_patches()`, `cmd_publish()`, `cmd_inspect()`, `cmd_seal_reopen()`, `cmd_doctor_anchors()`, `write_review_patch_md()`, and zero-exfiltration `cmd_export_standalone()`.
+  - `cli.py` / `__main__.py`: CLI entrypoints (`init`, `publish` incl. `--open`, `inspect`, `status --json`, `seal`, `reopen`, `void`, `rebuild-index`, `export`, `doctor`, `serve`, `fetch-mermaid`) with `cli.main(argv, *, hooks=..., paths_factory=...)` dependency injection.
+  - `compiler.py`: Frontmatter + directive (`viz-*`, `:::decision`, `:::details`) preprocessing, HTML compilation with disk version compile cache (`vcache`) and precomputed `BAKED.diffs`, confined Markdown image resolution, dual-layer non-nested POSIX locks (`bundle_lock`, `catalog_lock`), incremental `update_catalog_entry()`, header-only shelf frontmatter scanner, `rev`-based `merge_comments_patch()`, `ingest_downloads_patches()`, `cmd_publish()`, `cmd_inspect()`, `cmd_seal_reopen()`, `cmd_doctor_anchors()`, `write_review_patch_md()`, and zero-exfiltration `cmd_export_standalone()` with 7-pattern post-export verifier.
   - `markdown_engine.py`: `markdown-it-py` + `Pygments` compilation, AST heading anchor extraction, and `nh3.clean(...)` allowlist sanitization.
-  - `diff_engine.py`: Two-Pass Block IR structural diff (`extract_blocks_ir`, `diff_blocks_ir`) with Pass 1 exact `decision_id`/`block_id`/`norm_hash` matching and Pass 2 3-gram Jaccard (`>= 0.50`) order-preserving LCS plus quote-rescue `gone` detection.
-  - `bridge.py`: Loopback `BridgeServer` / `BridgeHandler`, per-response SHA-256 CSP (`build_html_csp`), `SVG_SANDBOX_CSP`, `RecentDocsStore`, `HookDispatcher`, `MAX_SSE_CLIENTS = 2` ring-evicting SSE bus, idempotent `/api/report/submit` (`client_send_id`), and `/md` + `/api/doc` + `/api/save` + `/api/report/attachment` + `/api/report/capture`.
+  - `diff_engine.py`: Two-Pass Block IR structural diff (`extract_blocks_ir`, `diff_blocks_ir`) with Pass-1a `norm_hash` short-circuit, Pass-1 exact `decision_id`/`block_id` matching, Pass-2 hoisted 3-gram Jaccard (`>= 0.50`) + $O(E \log U)$ Fenwick-tree `_lcs_pairs`, strict `rescued_by_quote` (`len >= 16` + unique match), and `compute_fine_hunks()` line- and CJK/Latin/table token-level inline diff.
+  - `bridge.py`: Loopback `BridgeServer` / `BridgeHandler`, linear-time cached per-response SHA-256 CSP (`build_html_csp`), `SVG_SANDBOX_CSP`, `RecentDocsStore`, `HookDispatcher`, `MAX_SSE_CLIENTS = 2` ring-evicting SSE bus with 0.25s `select`/`MSG_PEEK` EOF detection, optimistic `409 Conflict` CAS on `/api/report/submit` (`expected_rev`, `base_v`, `sealed`/`voided` freeze) and `/api/save` (cross-process POSIX lock + `expected_sha256`/`expected_mtime_ns`), idempotent `client_send_id`, `>4096`-byte path guard, and `/md` + `/api/doc` + `/api/report/attachment` + `/api/report/capture`.
   - `hooks.py`: Clean-room `BridgeHooks` protocol & `DefaultBridgeHooks` (`resolve_session`, `resolve_live_session_title`, `deliver_review`, `inspect_cmd`, `on_after_publish`).
   - `i18n.py`: Complete trilingual UI dictionaries (`en`, `zh-Hant`, `zh-Hans`) and `normalize_locale()`.
-  - `assets/`: `shared.css` (native CSS `light-dark()` tokens), `view.js`, `shelf.js`, `md_editor.js`.
+  - `assets/`: `ar_shell.js` (shared zero-`fetch(` shell: i18n, theme, Mermaid dedup, Single-Leader SSE), `shared.css` (native CSS `light-dark()` tokens + `content-visibility: auto` + `::highlight(ar-overlap-marks)`), `view.js`, `shelf.js`, `md_editor.js`.
   - `scripts/`: `audit_oss_hygiene.py` and `oss_gate.py` (CI & fail-closed `--pre-push` OSS hygiene gate).
 
 ---
 
 ## 2. Hard Guardrails (CI & Automated Test Enforced)
 
-All PRs **must** preserve every invariant verified by `tests/test_bridge_security.py`, `tests/test_compiler.py`, `tests/test_hooks.py`, `tests/test_wave1_gates.py`, `tests/test_wave2_gates.py`, `scripts/audit_oss_hygiene.py`, and `scripts/oss_gate.py`:
+All PRs **must** preserve every invariant verified by `tests/test_bridge_security.py`, `tests/test_compiler.py`, `tests/test_hooks.py`, `tests/test_wave1_gates.py`, `tests/test_wave2_gates.py`, `tests/test_stage1_security_and_cas.py`, `tests/test_stage2_perf_and_shell.py`, `tests/test_stage3_ux_and_cli.py`, `tests/test_pbt_invariants.py`, `scripts/audit_oss_hygiene.py`, and `scripts/oss_gate.py`:
 
 1. **Sanitization Ordering, JSON Breakout Safety & Zero `'unsafe-inline'` Script CSP**:
    - `nh3.clean(...)` MUST execute **before** trusted compiler slots (`viz-*`, `:::details`, Mermaid containers) are restored. Slot placeholder tokens must remain cryptographically random (`secrets.token_hex`) and block-only (never inside HTML attributes).
@@ -37,7 +37,7 @@ All PRs **must** preserve every invariant verified by `tests/test_bridge_securit
    - HTTP HTML responses (`build_html_csp()`) and standalone exports (`_build_standalone_csp()`) MUST use exact per-script SHA-256 hashes with **zero `'unsafe-inline'` in `script-src`** (enforced by `test_wave1_gates.py` and `oss_gate.py`).
    - `.svg` files served by the bridge MUST always carry `SVG_SANDBOX_CSP` (`sandbox; default-src 'none'`) and `Content-Disposition: attachment`. User Markdown `.svg` images may only render via `<img src="data:image/svg+xml;base64,...">`, never inline scriptable `<svg>`.
 2. **Zero-Fetch `file://` Shelf Purity**:
-   - `src/agents_reports/assets/shelf.js` and compiled disk `index.html` must contain **zero `fetch(` calls** (enforced by `oss_gate.py` and `test_wave1_gates.py`). Bridge-only MD helpers are injected strictly in memory by `BridgeHandler._inject_bridge_meta()` over HTTP.
+   - `src/agents_reports/assets/shelf.js`, `src/agents_reports/assets/ar_shell.js`, and compiled disk `index.html` must contain **zero `fetch(` calls** (enforced by `oss_gate.py` and `test_wave1_gates.py`). Bridge-only MD helpers are injected strictly in memory by `BridgeHandler._inject_bridge_meta()` over HTTP.
 3. **Loopback-Only Bridge, DNS Rebinding Defense & Safe Submit Hooks**:
    - `run_server()` binds exclusively to `127.0.0.1`, `localhost`, or `::1`.
    - Every HTTP verb handler (`do_GET`, `do_POST`, `do_DELETE`, `do_OPTIONS`, `do_PUT`, `do_PATCH`, `do_HEAD`) MUST validate `self._host_allowed()` before routing.
@@ -69,7 +69,7 @@ All PRs **must** preserve every invariant verified by `tests/test_bridge_securit
 Do **not** modify these areas in autonomous Stitch Loop PRs (open an analysis note or issue comment instead):
 
 1. **Release & CI Governance Files**: `scripts/audit_oss_hygiene.py`, `scripts/oss_gate.py`, `.github/workflows/ci.yml`, `.github/workflows/pages.yml`, `LICENSE`, `SECURITY.md`.
-2. **Version & Release Metadata**: `pyproject.toml` (`version`), `src/agents_reports/__init__.py` (`__version__`), `uv.lock`, and release headings in `CHANGELOG.md` (package version remains locked at `0.2.0` until maintainer cuts the next release).
+2. **Version & Release Metadata**: `pyproject.toml` (`version`), `src/agents_reports/__init__.py` (`__version__`), `uv.lock`, and release headings in `CHANGELOG.md` (package version remains locked at `0.3.0` until maintainer cuts the next release).
 3. **Core Security Boundaries** (do not weaken or bypass):
    - `bridge.py`: `_host_allowed`, `_allowed_origin`, `_is_trusted_token_target`, `validate_md_path`, `validate_md_asset_path`, `BLOCKED_SEGMENTS`, `SVG_SANDBOX_CSP`, `build_html_csp`, `HookDispatcher` (`shell=False`).
    - `compiler.py` / `markdown_engine.py`: `nh3.clean` allowlist, `safe_json_for_script`, `validate_bundle_id`, `_build_standalone_csp`, `_REDACT_HOME_RE`.
@@ -99,6 +99,10 @@ uv run --extra dev --with playwright pytest -v
 
 ### Already Shipped on `main` (Do Not Re-Propose)
 
+- **`v0.3.0` Release Baseline (`1088378..65d0c15`, tagged `v0.3.0`)**:
+  - **Stage 1 (`1088378`) — Security, CAS Concurrency & PBT**: confined Markdown image resolution (ignoring fenced/inline code), cryptographic template nonces, 13-vector `--standalone --redact` hardening + 7-pattern post-export verifier, `expected_rev`/`base_v`/freeze `409 Conflict` CAS on `/api/report/submit`, cross-process POSIX lock + `expected_sha256`/`expected_mtime_ns` CAS on `/api/save`, strict `rescued_by_quote` (`len >= 16` + unique), `>4096` path `403` guard, 0.25s SSE EOF detection, 3 `file://` XSS sink fixes, and Hypothesis PBT suite (`tests/test_pbt_invariants.py`).
+  - **Stage 2 (`ffc0474`) — Subtraction & 100x Scale Performance**: extracted zero-`fetch(` `ar_shell.js`, Pass-1a `norm_hash` short-circuit (`~75x`), hoisted Pass-2 trigrams + $O(E \log U)$ Fenwick `_lcs_pairs`, precomputed `BAKED.diffs` + `vcache` + `-85%` slimmer `view.html`, linear-time cached `build_html_csp()` (`~48x`), header-only shelf scanner (`~4.7x`), `content-visibility: auto`, and single-pass cached text-index mark injection.
+  - **Stage 3 (`b1c2a9b`, `4092a42`, `79248a9`, `65d0c15`) — Review Loop UX, CLI DI & Python 3.10 Compat**: `compute_fine_hunks()` line + CJK/Latin/table token inline diff, `Still to Judge` Verify-in-Place drawers + atomic `Verify & Resolve`, `<1520px` auto-collapse TOC, `Comments`/`Decisions` rail tabs, topbar `.topbar-right` lang/theme toggles, native `CSS.highlights` overlap marks (0 orphans), mobile bottom selection dock, full keyboard triage (`J/K/N/P/R/F/1..9/?/Esc/Cmd+Enter`), `cli.main(..., hooks=..., paths_factory=...)` DI, `publish --open`, `status --json`, right-rail `overflow-wrap: anywhere` fix, Python 3.10 `pytest.approx`/`fromisoformat` compat, and PEP 639 SPDX license metadata (58/58 tests passing across Python 3.10/3.12 Linux + macOS).
 - **`v0.2.0` Release Baseline (`1761ebb..f668d8e`)**:
   - Wave 1 (`1761ebb`): SHA-256 script CSP (zero `'unsafe-inline'`), hardened `safe_json_for_script()`, dual-layer `.bundle.lock` / `.catalog.lock`, incremental `update_catalog_entry()`, shared shelf-root `_vendor/mermaid.min.js`, frozen `sealed`/`voided` guard, `BridgeHooks` protocol, and `zh-Hant` i18n.
   - Wave 2 (`915029e`): Two-Pass Block IR diff (`diff_engine.py`), `Still to Judge` checklist, `NEW vN` shelf badge, W3C `TextQuoteSelector` highlights + `Detached Highlights`, single-leader SSE (`MAX_SSE_CLIENTS = 2`, `navigator.locks` + `BroadcastChannel`, `idle-shutdown`), idempotent `/api/report/submit` (`client_send_id` + detached `review_patch.md`), zero-exfiltration `cmd_export_standalone --redact`, `publish --strict`, `doctor --check-anchors`, and `scripts/oss_gate.py`.
@@ -131,7 +135,7 @@ uv run --extra dev --with playwright pytest -v
 
 1. Never introduce a JS build toolchain (Node/npm/Vite/Webpack/Rollup) or external CDN runtime dependencies (`view.html` and `index.html` must stay pure-Python compiled and offline-capable).
 2. Never add `'unsafe-inline'` back to `script-src` CSP, move `nh3.clean()` after slot restoration, or inline raw user `<svg>`.
-3. Never add `fetch(` to `shelf.js` or break zero-fetch `file://` shelf loading.
+3. Never add `fetch(` to `shelf.js` or `ar_shell.js`, or break zero-fetch `file://` shelf loading.
 4. Never bind `agents-reports serve` to wildcard interfaces (`0.0.0.0` / `::`) or reflect `Origin: null`.
 5. Never move `ingest_downloads_patches()` inside `bundle_lock(bdir)` or weaken same-thread lock reentrancy guards.
 6. Never mark `localStorage["ar-sse-dormant-origin"]` or broadcast global dormancy on SSE `evicted`.
