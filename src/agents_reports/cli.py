@@ -9,11 +9,12 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agents_reports import __version__
 from agents_reports.bridge import DEFAULT_HOST, DEFAULT_PORT, run_server
 from agents_reports.compiler import (
+    _build_bundle_catalog_entry,
     atomic_write_text,
     cmd_doctor_anchors,
     cmd_export_standalone,
@@ -25,7 +26,7 @@ from agents_reports.compiler import (
     get_paths,
     rebuild_global_shelf,
 )
-from agents_reports.hooks import parse_hook_command
+from agents_reports.hooks import BridgeHooks, DefaultBridgeHooks, parse_hook_command
 
 MERMAID_VERSION = "11.4.1"
 MERMAID_CDN_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.min.js"
@@ -66,7 +67,7 @@ def _cmd_fetch_mermaid(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
+def _cmd_serve(args: argparse.Namespace, *, hooks: Optional[BridgeHooks] = None) -> int:
     if args.on_submit:
         try:
             parse_hook_command(args.on_submit)
@@ -134,7 +135,60 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         qlmd_bin=qlmd_bin,
         idle_timeout_sec=args.idle_timeout,
         open_browser=args.open,
+        hooks=hooks,
     )
+
+
+def _cmd_status(args: argparse.Namespace, paths: Dict[str, Any], hooks: BridgeHooks) -> int:
+    root: Path = paths["reports_root"]
+    filter_project = (getattr(args, "project", "") or "").strip()
+    filter_status = (getattr(args, "status", "all") or "all").strip().lower()
+    items: List[Dict[str, Any]] = []
+    counts = {"reviewing": 0, "sealed": 0, "voided": 0, "open_comments": 0}
+    if root.is_dir():
+        for meta_path in sorted(root.glob("*/*/meta.json")):
+            try:
+                m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                entry = _build_bundle_catalog_entry(meta_path.parent, m_obj, hooks=hooks)
+            except Exception:
+                continue
+            st = str(entry.get("status") or "reviewing")
+            if st in counts:
+                counts[st] += 1
+            counts["open_comments"] += int(entry.get("open_comments") or 0)
+            if filter_project and entry.get("project") != filter_project:
+                continue
+            if filter_status != "all" and st != filter_status:
+                continue
+            items.append({
+                "bundle_id": entry["bundle_id"],
+                "project": entry["project"],
+                "title": entry["title"],
+                "status": st,
+                "latest": entry["latest"],
+                "open_comments": entry["open_comments"],
+                "total_comments": entry["total_comments"],
+                "updated_at": entry["updated_at"],
+            })
+    reviewing_first = sorted(items, key=lambda x: x["updated_at"], reverse=True)
+    reviewing_first.sort(key=lambda x: 0 if x["status"] == "reviewing" else (1 if x["status"] == "sealed" else 2))
+    payload = {
+        "ok": True,
+        "reports_root": str(root),
+        "counts": counts,
+        "bundles": reviewing_first,
+    }
+    if getattr(args, "json_out", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Agents Reports ({root}): "
+            f"{counts['reviewing']} reviewing, {counts['sealed']} sealed, {counts['voided']} voided, "
+            f"{counts['open_comments']} open comments"
+        )
+        for it in reviewing_first:
+            print(f"  [{it['status']}] {it['bundle_id']} (v{it['latest']}, open={it['open_comments']}) - {it['title']}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -165,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--workspace", default="")
     p_pub.add_argument("--reports-dir", default="")
     p_pub.add_argument("--strict", action="store_true")
+    p_pub.add_argument("--open", action="store_true", help="Open published report via hook/browser")
     p_pub.add_argument("--no-ingest", action="store_true")
     p_pub.add_argument("--demo", action="store_true", help="Build static demo showcase (modal preview, synthetic paths)")
     p_pub.add_argument("--qlmd", action="store_true", help="Optional macOS qlmarkdown_cli fast-path")
@@ -204,6 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--check-anchors", action="store_true", help="Dry-run reviewing bundles and check comment block_id anchors")
     p_doc.add_argument("--reports-dir", default="")
 
+    p_st = sub.add_parser("status", help="List report review status and open comment counts (machine-readable with --json)")
+    p_st.add_argument("--reports-dir", default="")
+    p_st.add_argument("--project", default="", help="Filter by project name")
+    p_st.add_argument("--status", default="all", choices=("all", "reviewing", "sealed", "voided"))
+    p_st.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON for AI agent pipelines")
+
     p_exp = sub.add_parser("export", help="Export a self-contained single-file HTML report")
     p_exp.add_argument("bundle_id")
     p_exp.add_argument("--standalone", action="store_true", default=True, help="Emit self-contained zero-exfiltration HTML")
@@ -233,16 +294,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    hooks: Optional[BridgeHooks] = None,
+    paths_factory: Optional[Callable[[argparse.Namespace], Dict[str, Any]]] = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    eff_hooks: BridgeHooks = hooks or DefaultBridgeHooks()
 
     if args.cmd == "fetch-mermaid":
         return _cmd_fetch_mermaid(args)
     if args.cmd == "serve":
-        return _cmd_serve(args)
+        return _cmd_serve(args, hooks=eff_hooks)
 
-    paths = get_paths(reports_dir=getattr(args, "reports_dir", "") or None)
+    paths = (
+        paths_factory(args)
+        if callable(paths_factory)
+        else get_paths(reports_dir=getattr(args, "reports_dir", "") or None)
+    )
 
     if args.cmd == "init":
         rc, msg = cmd_init(
@@ -278,6 +349,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             demo_mode=args.demo,
             use_qlmd=args.qlmd,
             force_recompile_sealed=args.force_recompile_sealed,
+            open_browser=getattr(args, "open", False),
+            hooks=eff_hooks,
             locale=args.locale or None,
         )
         if rc != 0:
@@ -291,6 +364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             bundle_id=args.bundle_id,
             paths=paths,
             ingest_downloads=args.ingest_downloads,
+            hooks=eff_hooks,
         )
         if rc != 0:
             sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
@@ -307,6 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             promoted_to=getattr(args, "promoted_to", ""),
             reason=getattr(args, "reason", ""),
             force=getattr(args, "force", False),
+            hooks=eff_hooks,
         )
         if rc != 0:
             sys.stderr.write(json.dumps(res, ensure_ascii=False) + "\n")
@@ -315,7 +390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return rc
 
     if args.cmd == "rebuild-index":
-        cat = rebuild_global_shelf(paths, demo_mode=args.demo, locale=args.locale or None)
+        cat = rebuild_global_shelf(paths, demo_mode=args.demo, hooks=eff_hooks, locale=args.locale or None)
         print(json.dumps({
             "ok": True,
             "bundles": len(cat["bundles"]),
@@ -328,12 +403,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return rc
 
+    if args.cmd == "status":
+        return _cmd_status(args, paths, eff_hooks)
+
     if args.cmd == "export":
         rc, res = cmd_export_standalone(
             bundle_id=args.bundle_id,
             paths=paths,
             out_path=args.out or None,
             redact=args.redact,
+            hooks=eff_hooks,
             locale=args.locale or None,
         )
         (sys.stderr if rc else sys.stdout).write(json.dumps(res, ensure_ascii=False) + "\n")

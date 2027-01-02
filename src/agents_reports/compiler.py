@@ -1847,8 +1847,6 @@ def render_bundle_view_html(
         <button type="button" class="l-tool-btn" id="btn-font-inc" data-i18n-title="font_inc_title" title="{html_lib.escape(tr["font_inc_title"])}">A+</button>
         <button type="button" class="l-tool-btn" id="btn-toggle-width" data-i18n="wide" data-i18n-title="wide_title" title="{html_lib.escape(tr["wide_title"])}" aria-pressed="false">{html_lib.escape(tr["wide"])}</button>
         <button type="button" class="l-tool-btn" id="btn-toggle-mark-mode" data-i18n="mark" data-i18n-title="mark_title" title="{html_lib.escape(tr["mark_title"])}" aria-pressed="false">{html_lib.escape(tr["mark"])}</button>
-        <button type="button" class="l-tool-btn" id="btn-lang-toggle" data-i18n="lang_short" data-i18n-title="lang_toggle_title" title="{html_lib.escape(tr["lang_toggle_title"])}">{html_lib.escape(tr["lang_short"])}</button>
-        <button type="button" class="l-tool-btn" id="btn-theme-toggle" data-i18n-title="theme_title" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
         <button type="button" class="l-tool-btn" id="btn-open-inspector" data-i18n-title="md_btn_title" title="{html_lib.escape(tr["md_btn_title"])}">MD</button>
       </div>
     </aside>
@@ -1866,6 +1864,8 @@ def render_bundle_view_html(
             <input type="radio" name="viewMode" id="vm-prev" value="prev"><label for="vm-prev" data-i18n="prev">{html_lib.escape(tr["prev"])}</label>
             <input type="radio" name="viewMode" id="vm-diff" value="diff"><label for="vm-diff" data-i18n="diff" data-i18n-title="diff_title" title="{html_lib.escape(tr["diff_title"])}">{html_lib.escape(tr["diff"])}</label>
           </div>
+          <button type="button" class="l-tool-btn topbar-tool-btn" id="btn-lang-toggle" data-i18n="lang_short" data-i18n-title="lang_toggle_title" title="{html_lib.escape(tr["lang_toggle_title"])}">{html_lib.escape(tr["lang_short"])}</button>
+          <button type="button" class="l-tool-btn topbar-tool-btn" id="btn-theme-toggle" data-i18n-title="theme_title" title="{html_lib.escape(tr["theme_title"])}">{THEME_SVG_HTML}</button>
           <button type="button" class="btn-quiet" id="btn-toggle-rail" data-i18n-title="toggle_rail_title" title="{html_lib.escape(tr["toggle_rail_title"])}" aria-expanded="false" aria-controls="pane-rail">{html_lib.escape(tr["review"])}</button>
         </div>
       </header>
@@ -1886,6 +1886,13 @@ def render_bundle_view_html(
           </div>
           <button type="button" class="icon-btn" id="btn-pin-rail" data-i18n-title="pin_rail_title" title="{html_lib.escape(tr["pin_rail_title"])}" aria-label="{html_lib.escape(tr["pin_rail_title"])}" aria-pressed="false">{PIN_SVG_HTML}</button>
           <button type="button" class="icon-btn" id="btn-close-rail" data-i18n-title="close_rail_title" title="{html_lib.escape(tr["close_rail_title"])}" aria-label="{html_lib.escape(tr["close_rail_title"])}">{CLOSE_SVG_HTML}</button>
+        </div>
+      </div>
+
+      <div class="rail-tabs-bar" id="rail-tabs-bar" style="display:none;">
+        <div class="segmented full-width" role="tablist" id="rail-tab-control" aria-label="Review panel tabs">
+          <input type="radio" name="railTab" id="rt-comments" value="comments" checked><label for="rt-comments" id="lbl-rt-comments" data-i18n="rail_tab_comments">{html_lib.escape(tr["rail_tab_comments"])}</label>
+          <input type="radio" name="railTab" id="rt-decisions" value="decisions"><label for="rt-decisions" id="lbl-rt-decisions" data-i18n="rail_tab_decisions">{html_lib.escape(tr["rail_tab_decisions"])}</label>
         </div>
       </div>
 
@@ -1937,8 +1944,8 @@ def render_bundle_view_html(
         </div>
       </form>
       <div class="kbd-hint-bar">
-        <span><kbd>J</kbd>/<kbd>K</kbd> nav · <kbd>C</kbd> rail · <kbd>M</kbd> mark</span>
-        <span id="kbd-submit-hint"><kbd>Cmd+Shift+C</kbd> submit</span>
+        <span><kbd>J</kbd>/<kbd>K</kbd> · <kbd>N</kbd>/<kbd>P</kbd> · <kbd>R</kbd> · <kbd>?</kbd></span>
+        <span id="kbd-submit-hint"><kbd>Cmd+Enter</kbd> submit</span>
       </div>
     </aside>
   </div>
@@ -2004,6 +2011,30 @@ def render_bundle_view_html(
           </div>
           <button type="submit" class="btn-primary" data-i18n="add_pin_note">{html_lib.escape(tr["add_pin_note"])}</button>
         </form>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="shortcuts-dialog" closedby="any" aria-labelledby="shortcuts-title">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="shortcuts-title" data-i18n="shortcuts_title">{html_lib.escape(tr["shortcuts_title"])}</h2>
+        <button type="button" class="btn-quiet" id="btn-close-shortcuts" data-i18n="close_esc">{html_lib.escape(tr["close_esc"])}</button>
+      </div>
+      <div class="dialog-body">
+        <div class="shortcuts-grid">
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>J</kbd> / <kbd>K</kbd></span><span data-i18n="kbd_nav_blocks">{html_lib.escape(tr["kbd_nav_blocks"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>N</kbd> / <kbd>P</kbd></span><span data-i18n="kbd_nav_open">{html_lib.escape(tr["kbd_nav_open"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>R</kbd></span><span data-i18n="kbd_resolve_cur">{html_lib.escape(tr["kbd_resolve_cur"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>F</kbd></span><span data-i18n="kbd_followup_cur">{html_lib.escape(tr["kbd_followup_cur"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>1</kbd>..<kbd>9</kbd></span><span data-i18n="kbd_pick_dec">{html_lib.escape(tr["kbd_pick_dec"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>C</kbd></span><span data-i18n="kbd_toggle_rail">{html_lib.escape(tr["kbd_toggle_rail"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>D</kbd></span><span data-i18n="kbd_toggle_diff">{html_lib.escape(tr["kbd_toggle_diff"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>M</kbd></span><span data-i18n="kbd_toggle_mark">{html_lib.escape(tr["kbd_toggle_mark"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>W</kbd> / <kbd>T</kbd></span><span data-i18n="kbd_toggle_wide">{html_lib.escape(tr["kbd_toggle_wide"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>Cmd+Enter</kbd></span><span data-i18n="kbd_submit_cmd">{html_lib.escape(tr["kbd_submit_cmd"])}</span></div>
+          <div class="shortcut-row"><span class="shortcut-keys"><kbd>?</kbd></span><span data-i18n="kbd_help">{html_lib.escape(tr["kbd_help"])}</span></div>
+        </div>
       </div>
     </div>
   </dialog>

@@ -5,11 +5,13 @@ compile-time `stillToJudge` / `gone` alerts and interactive `vA vs vB` diffs sta
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 _WS_RE = re.compile(r"\s+")
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[^\s\w\u4e00-\u9fff]+|\w+|\s+")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})([A-Za-z0-9_-]*)(.*)$")
 _HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*$")
 _EXPLICIT_ID_RE = re.compile(r"\s*\{#([a-zA-Z0-9_-]+)\}\s*$")
@@ -247,6 +249,105 @@ def _lcs_pairs(pairs: List[Tuple[int, int, float]]) -> List[Tuple[int, int, floa
     return res
 
 
+def _inline_word_diff(old_line: str, new_line: str) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """Compute token-level inline diff spans for a replaced line pair (handles CJK + Latin + Markdown tables)."""
+    otoks = _TOKEN_RE.findall(old_line)
+    ntoks = _TOKEN_RE.findall(new_line)
+    if len(otoks) + len(ntoks) > 400:
+        return ([{"op": "del", "text": old_line}], [{"op": "ins", "text": new_line}])
+    sm = difflib.SequenceMatcher(None, otoks, ntoks, autojunk=False)
+    old_spans: List[Dict[str, str]] = []
+    new_spans: List[Dict[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            txt = "".join(otoks[i1:i2])
+            if txt:
+                old_spans.append({"op": "eq", "text": txt})
+                new_spans.append({"op": "eq", "text": txt})
+        elif tag in ("delete", "replace"):
+            ot = "".join(otoks[i1:i2])
+            if ot:
+                old_spans.append({"op": "del", "text": ot})
+            if tag == "replace":
+                nt = "".join(ntoks[j1:j2])
+                if nt:
+                    new_spans.append({"op": "ins", "text": nt})
+        elif tag == "insert":
+            nt = "".join(ntoks[j1:j2])
+            if nt:
+                new_spans.append({"op": "ins", "text": nt})
+    return old_spans, new_spans
+
+
+def compute_fine_hunks(
+    old_text: str,
+    new_text: str,
+    *,
+    context_lines: int = 1,
+    max_hunks: int = 18,
+    max_lines: int = 140,
+) -> List[Dict[str, Any]]:
+    """Compute focused line+word hunks so table cell edits and long prose edits never suffer 0%-signal truncation."""
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    if old_lines == new_lines:
+        return []
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    hunks: List[Dict[str, Any]] = []
+    emitted_lines = 0
+    for group in sm.get_grouped_opcodes(context_lines):
+        if len(hunks) >= max_hunks or emitted_lines >= max_lines:
+            break
+        old_start = group[0][1] + 1
+        new_start = group[0][3] + 1
+        rows: List[Dict[str, Any]] = []
+        for tag, i1, i2, j1, j2 in group:
+            if emitted_lines >= max_lines:
+                break
+            if tag == "equal":
+                for k in range(i1, i2):
+                    rows.append({"kind": "ctx", "old_ln": k + 1, "new_ln": j1 + (k - i1) + 1, "text": old_lines[k]})
+                    emitted_lines += 1
+                    if emitted_lines >= max_lines:
+                        break
+            elif tag == "delete":
+                for k in range(i1, i2):
+                    rows.append({"kind": "del", "old_ln": k + 1, "spans": [{"op": "del", "text": old_lines[k]}]})
+                    emitted_lines += 1
+                    if emitted_lines >= max_lines:
+                        break
+            elif tag == "insert":
+                for k in range(j1, j2):
+                    rows.append({"kind": "ins", "new_ln": k + 1, "spans": [{"op": "ins", "text": new_lines[k]}]})
+                    emitted_lines += 1
+                    if emitted_lines >= max_lines:
+                        break
+            elif tag == "replace":
+                olen = i2 - i1
+                nlen = j2 - j1
+                paired = min(olen, nlen)
+                for p in range(paired):
+                    o_sp, n_sp = _inline_word_diff(old_lines[i1 + p], new_lines[j1 + p])
+                    rows.append({"kind": "del", "old_ln": i1 + p + 1, "spans": o_sp})
+                    rows.append({"kind": "ins", "new_ln": j1 + p + 1, "spans": n_sp})
+                    emitted_lines += 2
+                    if emitted_lines >= max_lines:
+                        break
+                for p in range(paired, olen):
+                    if emitted_lines >= max_lines:
+                        break
+                    rows.append({"kind": "del", "old_ln": i1 + p + 1, "spans": [{"op": "del", "text": old_lines[i1 + p]}]})
+                    emitted_lines += 1
+                for p in range(paired, nlen):
+                    if emitted_lines >= max_lines:
+                        break
+                    rows.append({"kind": "ins", "new_ln": j1 + p + 1, "spans": [{"op": "ins", "text": new_lines[j1 + p]}]})
+                    emitted_lines += 1
+        if rows:
+            hunks.append({"old_start": old_start, "new_start": new_start, "rows": rows})
+    return hunks
+
+
 def diff_blocks_ir(
     old_blocks: Sequence[Dict[str, Any]],
     new_blocks: Sequence[Dict[str, Any]],
@@ -374,6 +475,9 @@ def diff_blocks_ir(
             ni, st, sc = matched_old[oi]
             nb = new_list[ni]
             counts[st] += 1
+            otxt = ob.get("text") or ""
+            ntxt = nb.get("text") or ""
+            hunks = compute_fine_hunks(otxt, ntxt) if st == "modified" else []
             items.append({
                 "status": st,
                 "score": sc,
@@ -382,8 +486,9 @@ def diff_blocks_ir(
                 "kind": nb.get("kind") or ob.get("kind"),
                 "old_title": ob.get("title") or "",
                 "new_title": nb.get("title") or "",
-                "old_text": ob.get("text") or "",
-                "new_text": nb.get("text") or "",
+                "old_text": otxt,
+                "new_text": ntxt,
+                "hunks": hunks,
                 "gone": False,
             })
         else:

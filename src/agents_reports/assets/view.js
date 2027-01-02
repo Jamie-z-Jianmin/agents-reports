@@ -112,6 +112,10 @@
     diffFromV: null,
     diffToV: META.latest,
     stjApproved: {},
+    stjExpandedDiff: {},
+    railTab: "comments",
+    autoCollapsedToc: false,
+    focusedCommentUid: null,
     pendingClientSendId: null,
     sseDormant: false,
     sseActive: false,
@@ -244,9 +248,14 @@
     leftSessions: document.getElementById("left-sessions-panel"),
     lblSessionsTab: document.getElementById("lbl-sessions-tab"),
     railDecisions: document.getElementById("rail-decisions-wrap"),
+    railTabsBar: document.getElementById("rail-tabs-bar"),
+    lblRtComments: document.getElementById("lbl-rt-comments"),
+    lblRtDecisions: document.getElementById("lbl-rt-decisions"),
     commentList: document.getElementById("comment-list"),
     railHeading: document.getElementById("rail-heading"),
     railCountPill: document.getElementById("rail-count-pill"),
+    shortcutsDialog: document.getElementById("shortcuts-dialog"),
+    btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
     composerForm: document.getElementById("comment-form"),
     composerBlock: document.getElementById("composer-block"),
     composerAssignee: document.getElementById("composer-assignee"),
@@ -312,7 +321,43 @@
       el.btnToggleRail.setAttribute("aria-expanded", isOpen ? "true" : "false");
       el.btnToggleRail.classList.toggle("is-active", isOpen);
     }
-    if (isOpen && focusComposer) setTimeout(() => el.composerText.focus(), 60);
+    // Adaptive dual-column (<1520px desktop): auto-collapse left TOC when opening rail to protect prose width
+    if (el.workbenchRoot && window.innerWidth > 860 && window.innerWidth < 1520) {
+      if (isOpen && !el.workbenchRoot.classList.contains("tree-collapsed")) {
+        el.workbenchRoot.classList.add("tree-collapsed");
+        if (el.btnToggleTreeDesktop) el.btnToggleTreeDesktop.setAttribute("aria-expanded", "false");
+        state.autoCollapsedToc = true;
+      } else if (!isOpen && state.autoCollapsedToc) {
+        el.workbenchRoot.classList.remove("tree-collapsed");
+        if (el.btnToggleTreeDesktop) el.btnToggleTreeDesktop.setAttribute("aria-expanded", "true");
+        state.autoCollapsedToc = false;
+      }
+    }
+    if (isOpen && focusComposer) {
+      setRailTab("comments");
+      setTimeout(() => el.composerText.focus(), 60);
+    }
+  };
+
+  const setRailTab = (tab) => {
+    state.railTab = tab === "decisions" ? "decisions" : "comments";
+    const rtC = document.getElementById("rt-comments");
+    const rtD = document.getElementById("rt-decisions");
+    if (rtC) rtC.checked = state.railTab === "comments";
+    if (rtD) rtD.checked = state.railTab === "decisions";
+    syncRailTabVisibility();
+  };
+
+  const syncRailTabVisibility = () => {
+    const vObj = BAKED.versions["v" + META.latest] || {};
+    const decCount = (vObj.decisions || []).length;
+    const openCnt = openComments().length;
+    if (el.railTabsBar) el.railTabsBar.style.display = decCount > 0 ? "" : "none";
+    if (el.lblRtComments) el.lblRtComments.textContent = `${tr("rail_tab_comments", "Comments")} (${openCnt})`;
+    if (el.lblRtDecisions) el.lblRtDecisions.textContent = `${tr("rail_tab_decisions", "Decisions")} (${decCount})`;
+    if (decCount === 0 && state.railTab === "decisions") state.railTab = "comments";
+    if (el.commentList) el.commentList.style.display = state.railTab === "comments" ? "flex" : "none";
+    if (el.railDecisions) el.railDecisions.style.display = (decCount > 0 && state.railTab === "decisions") ? "flex" : "none";
   };
 
   const WKEY = "ar-wide-reading";
@@ -358,7 +403,7 @@
     const next = FONT_STEPS[Math.max(0, Math.min(FONT_STEPS.length - 1, idx + delta))];
     try { localStorage.setItem(FKEY, String(next)); } catch (_) {}
     applyReadingPrefs();
-    showToast(`Font size: ${Math.round(next * 100)}%`);
+    showToast(`${tr("toast_font_size", "Font size")}: ${Math.round(next * 100)}%`);
   };
   const toggleWideReading = () => {
     const next = !document.body.classList.contains("is-wide-reading");
@@ -407,7 +452,7 @@
 
   if (DEMO_MODE) {
     el.btnSubmit.textContent = tr("preview_payload", "Preview Payload");
-    if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Shift+C</kbd> Preview";
+    if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Enter</kbd> Preview";
     const dlbl = document.getElementById("draft-status-label");
     if (dlbl) dlbl.textContent = tr("demo_preview_lbl", "Demo mode (local preview)");
   } else if (IS_BRIDGE) {
@@ -415,7 +460,7 @@
     el.btnSaveOnly.style.display = "";
     if (el.btnAttCapture && NATIVE_CAPTURE) el.btnAttCapture.style.display = "";
     if (el.btnAttPick) el.btnAttPick.style.display = "";
-    if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Shift+C</kbd> Submit";
+    if (el.kbdSubmitHint) el.kbdSubmitHint.innerHTML = "<kbd>Cmd+Enter</kbd> Submit";
     const dlbl = document.getElementById("draft-status-label");
     if (dlbl) dlbl.textContent = tr("bridge_connected", "Local bridge connected");
   }
@@ -726,7 +771,12 @@
       seenBlocks.add(c.block_id);
       items.push({
         id: `comment:${c.uid}`,
+        uid: c.uid,
+        short_id: c.short_id,
+        block_id: c.block_id,
+        quote: c.quote || "",
         tag,
+        hunks: (d && Array.isArray(d.hunks)) ? d.hunks : [],
         label: `${c.short_id} · ${(d && (d.new_title || d.old_title)) || c.block_id}: ${firstNote.slice(0, 72)}`,
         jumpBlock
       });
@@ -735,12 +785,73 @@
       if (seenBlocks.has(gb.old_block_id)) continue;
       items.push({
         id: `gone:${gb.old_block_id}`,
+        uid: "",
+        short_id: "",
+        block_id: gb.old_block_id,
+        quote: "",
         tag: "gone",
+        hunks: [],
         label: `${gb.old_title || gb.old_block_id}`,
         jumpBlock: ""
       });
     }
     return items;
+  }
+
+  function renderDiffHunksHtml(hunks, fallbackOld, fallbackNew) {
+    if (Array.isArray(hunks) && hunks.length) {
+      return hunks.map((hk) => {
+        const rowsHtml = (hk.rows || []).map((row) => {
+          const k = row.kind || "ctx";
+          const ln = k === "ins" ? (row.new_ln || "") : (row.old_ln || "");
+          const sign = k === "del" ? "-" : (k === "ins" ? "+" : " ");
+          let content = "";
+          if (Array.isArray(row.spans)) {
+            content = row.spans.map((sp) => {
+              const t = esc(sp.text || "");
+              if (sp.op === "del") return `<del class="diff-del">${t}</del>`;
+              if (sp.op === "ins") return `<ins class="diff-ins">${t}</ins>`;
+              return t;
+            }).join("");
+          } else {
+            content = esc(row.text || "");
+          }
+          return `<div class="diff-line is-${esc(k)}"><span class="diff-ln">${esc(ln)}</span><span class="diff-sign">${sign}</span><span>${content}</span></div>`;
+        }).join("");
+        return `<div class="diff-hunk-box"><div class="diff-hunk-hdr">@@ -${safeNum(hk.old_start)} +${safeNum(hk.new_start)} @@</div><div class="diff-hunk-scroll">${rowsHtml}</div></div>`;
+      }).join("");
+    }
+    if (fallbackOld || fallbackNew) {
+      return `<div class="diff-row"><div class="diff-col old"><pre class="diff-excerpt">${esc((fallbackOld || "").slice(0, 600))}</pre></div><div class="diff-col new"><pre class="diff-excerpt">${esc((fallbackNew || "").slice(0, 600))}</pre></div></div>`;
+    }
+    return `<p class="comment-meta">${esc(tr("no_line_diff_hint", "No text diff in this block (unchanged)."))}</p>`;
+  }
+
+  function verifyAndResolveComment(uid, stjId) {
+    const c = state.comments.find((x) => x.uid === uid);
+    if (!c) return false;
+    if (latestEv(c).state !== "resolved") {
+      const euid = mkUid(REVIEWER);
+      if (!Array.isArray(c.events)) c.events = [];
+      c.events.push({ event_uid: euid, ts: nowIso(), state: "resolved", actor: REVIEWER, note: "Verified in latest revision" });
+      state.pendingEventUids.push(euid);
+    }
+    const sid = stjId || `comment:${uid}`;
+    state.stjApproved[sid] = true;
+    saveStjApproved();
+    saveDraft(decisionEuids);
+    renderAll();
+    showToast(`${tr("verified_resolved_toast", "Verified & resolved")} ${c.short_id}`);
+    return true;
+  }
+
+  function startFollowupOnComment(uid) {
+    const c = state.comments.find((x) => x.uid === uid);
+    if (!c) return;
+    if (c.block_id) el.composerBlock.value = c.block_id;
+    const firstNote = (Array.isArray(c.events) && c.events[0] && c.events[0].note) || "";
+    setComposerQuote(c.quote || `${c.short_id}: ${firstNote.slice(0, 120)}`);
+    setRailOpen(true, true);
   }
 
   function renderSurface() {
@@ -799,14 +910,14 @@
       const vOpts = (selV) => vKeys.map((vk) => `<option value="${vk}" ${vk === selV ? "selected" : ""}>v${vk}</option>`).join("");
       const changedItems = (diffData.items || []).filter((it) => it.status !== "unchanged");
       const diffCardsHtml = changedItems.length
-        ? changedItems.map((it) => {
+        ? changedItems.map((it, idx) => {
             const badgeCls = it.gone ? "is-gone" : (it.status === "modified" ? "is-changed" : "is-unchanged");
             const badgeTxt = it.gone ? tr("diff_gone", "Gone") : (it.status === "added" ? tr("diff_added", "Added") : (it.status === "removed" ? tr("diff_removed", "Removed") : `${tr("diff_modified", "Modified")} (${Math.round((it.score || 0) * 100)}%)`));
             const title = it.new_title || it.old_title || it.new_block_id || it.old_block_id || "Section";
             const body = it.status === "modified"
-              ? `<div class="diff-row"><div class="diff-col old"><strong>v${fV} · ${esc(it.old_title || "")}</strong><pre class="diff-excerpt">${esc((it.old_text || "").slice(0, 600))}</pre></div><div class="diff-col new"><strong>v${tV} · ${esc(it.new_title || "")}</strong><pre class="diff-excerpt">${esc((it.new_text || "").slice(0, 600))}</pre></div></div>`
-              : `<pre class="diff-excerpt">${esc((it.new_text || it.old_text || "").slice(0, 600))}</pre>`;
-            return `<article class="diff-block-card ${it.gone ? "is-gone" : ""}">
+              ? renderDiffHunksHtml(it.hunks, it.old_text, it.new_text)
+              : `<pre class="diff-excerpt">${esc((it.new_text || it.old_text || "").slice(0, 1200))}</pre>`;
+            return `<article class="diff-block-card ${it.gone ? "is-gone" : ""}" data-block-id="blk-diff-card-${idx}">
               <div class="diff-block-head"><span class="diff-block-title">${esc(title)}</span><span class="stj-tag ${badgeCls}">${esc(badgeTxt)}</span></div>
               ${body}
             </article>`;
@@ -845,11 +956,30 @@
           </div>
           <div class="stj-list">${stjItems.map((it) => {
             const done = !!state.stjApproved[it.id];
-            return `<div class="stj-item ${done ? "is-done" : ""}">
-              <div class="stj-item-left">
-                <label><input type="checkbox" data-stj-id="${esc(it.id)}" ${done ? "checked" : ""}><span class="stj-tag is-${esc(it.tag)}">${esc(tagLabel(it.tag))}</span><span class="stj-item-text" title="${esc(it.label)}">${esc(it.label)}</span></label>
+            const hasHunks = Array.isArray(it.hunks) && it.hunks.length > 0;
+            const expanded = Boolean(state.stjExpandedDiff[it.id]);
+            const diffBtn = hasHunks
+              ? `<button type="button" class="btn-link" data-stj-toggle-diff="${esc(it.id)}">${esc(tr("verify_diff_toggle", "Inspect Diff"))}</button>`
+              : "";
+            const verifyBtn = (it.uid && !done)
+              ? `<button type="button" class="stj-verify-btn" data-stj-verify-uid="${esc(it.uid)}" data-stj-item-id="${esc(it.id)}">${esc(tr("verify_resolve", "Verify & Resolve"))}</button>`
+              : "";
+            const followBtn = (it.uid && !done)
+              ? `<button type="button" class="btn-link" data-stj-followup-uid="${esc(it.uid)}">${esc(tr("still_needs_work", "Follow-up"))}</button>`
+              : "";
+            const drawerHtml = (hasHunks && expanded)
+              ? `<div class="stj-diff-drawer">${renderDiffHunksHtml(it.hunks, "", "")}</div>`
+              : "";
+            return `<div class="stj-item-wrap ${done ? "is-done" : ""}">
+              <div class="stj-item-row">
+                <div class="stj-item-left">
+                  <label><input type="checkbox" data-stj-id="${esc(it.id)}" ${done ? "checked" : ""}><span class="stj-tag is-${esc(it.tag)}">${esc(tagLabel(it.tag))}</span><span class="stj-item-text" title="${esc(it.label)}">${esc(it.label)}</span></label>
+                </div>
+                <div class="stj-item-actions">
+                  ${diffBtn}${verifyBtn}${followBtn}${it.jumpBlock ? `<button type="button" class="btn-link" data-jump-block="${esc(it.jumpBlock)}">${esc(tr("jump", "Jump"))}</button>` : ""}
+                </div>
               </div>
-              ${it.jumpBlock ? `<button type="button" class="btn-link" data-jump-block="${esc(it.jumpBlock)}">${esc(tr("jump", "Jump"))}</button>` : ""}
+              ${drawerHtml}
             </div>`;
           }).join("")}</div>
         </section>`;
@@ -899,6 +1029,7 @@
     syncMediaBadges();
     renderLeftToc(vObj, countOpen);
     renderRailDecisions(vObj);
+    syncRailTabVisibility();
     initOutlineSpy();
 
     const opts = [
@@ -931,6 +1062,7 @@
       el.railCountPill.classList.toggle("is-show", open.length > 0);
     }
     if (el.btnToggleRail) el.btnToggleRail.textContent = open.length ? `${tr("review", "Review")} (${open.length})` : tr("review", "Review");
+    syncRailTabVisibility();
     const visible = state.comments.filter((c) => state.commentFilter === "all" || latestEv(c).state !== "resolved");
     if (!visible.length) {
       el.commentList.innerHTML = `<p class="comment-meta" style="padding:4px 2px;">${esc(state.commentFilter === "open" ? tr("no_open_comments", "No open comments yet.") : tr("no_comments", "No comments yet."))}</p>`;
@@ -939,6 +1071,7 @@
     el.commentList.innerHTML = visible.map((c) => {
       const last = latestEv(c);
       const res = last.state === "resolved";
+      const isFocused = state.focusedCommentUid === c.uid;
       const firstNote = (Array.isArray(c.events) && c.events[0] && c.events[0].note) || "";
       let pinTxt = "";
       if (c.pin) {
@@ -956,7 +1089,7 @@
         return `<button type="button" class="comment-att-thumb" data-open-att-src="${esc(src)}" data-open-att-key="${esc(key)}" data-open-att-title="${esc(c.short_id)} Attachment ${idx + 1}" title="Inspect or annotate screenshot"><img src="${esc(src)}" alt="${esc(c.short_id)} screenshot ${idx + 1}"></button>`;
       }).join("")}</div>` : "";
       const assetBtn = c.pin && c.pin.asset ? `<button type="button" class="btn-link" data-open-asset="${esc(c.pin.asset)}">${esc(tr("view_pin", "View Pin"))}</button>` : "";
-      return `<article class="comment-item ${res ? "resolved" : ""}">
+      return `<article class="comment-item ${res ? "resolved" : ""} ${isFocused ? "is-kbd-focused" : ""}" data-comment-uid="${esc(c.uid)}">
         <div class="comment-top"><span class="comment-num">${esc(c.short_id)}</span><span class="comment-meta">@${esc(c.assignee)} · v${safeNum(c.version)}${esc(pinTxt)}</span></div>
         ${quoteHtml}
         <p class="comment-text" data-jump-block="${esc(c.block_id)}" title="${esc(tr("jump", "Jump"))}">${esc(firstNote)}</p>
@@ -1043,7 +1176,7 @@
     return { segments, full };
   }
 
-  function _matchInTextIndex(indexObj, targetText, prefix, suffix) {
+  function _matchInTextIndex(indexObj, targetText, prefix, suffix, allowInsideMark) {
     const normTarget = _normMarkWs(targetText).trim();
     if (!normTarget || !indexObj || !indexObj.full) return null;
     const { segments, full } = indexObj;
@@ -1087,7 +1220,7 @@
     }
     const endIdx = idx + normTarget.length;
     const hits = segments.filter((s) => s.end > idx && s.start < endIdx);
-    if (!hits.length || hits.some((s) => s.insideMark)) return null;
+    if (!hits.length || (!allowInsideMark && hits.some((s) => s.insideMark))) return null;
     const slices = [];
     for (const seg of hits) {
       const nStart = Math.max(0, idx - seg.start);
@@ -1118,6 +1251,9 @@
 
   function applyUserMarks() {
     state.orphanedMarks = [];
+    if (typeof CSS !== "undefined" && CSS.highlights) {
+      try { CSS.highlights.delete("ar-overlap-marks"); } catch (_) {}
+    }
     const slot = document.getElementById("orphan-marks-slot");
     if (state.viewMode === "diff" || !state.marks || !state.marks.length) {
       if (slot) slot.innerHTML = "";
@@ -1139,6 +1275,7 @@
       return surfaceIdx;
     };
     const nodeRanges = new Map();
+    const overlapMarks = [];
     const overlapsExisting = (slices) => slices.some(({ node, sOff, eOff }) => {
       const arr = nodeRanges.get(node);
       return Boolean(arr && arr.some((r) => sOff < r.eOff && eOff > r.sOff));
@@ -1150,10 +1287,14 @@
       const sfx = mk.suffix || "";
       let slices = null;
       const bIdx = getBlockIdx(mk.block_id);
-      if (bIdx) slices = _matchInTextIndex(bIdx, exact, pfx, sfx);
-      if (!slices) slices = _matchInTextIndex(getSurfaceIdx(), exact, pfx, sfx);
-      if (!slices || overlapsExisting(slices)) {
+      if (bIdx) slices = _matchInTextIndex(bIdx, exact, pfx, sfx, false);
+      if (!slices) slices = _matchInTextIndex(getSurfaceIdx(), exact, pfx, sfx, false);
+      if (!slices) {
         state.orphanedMarks.push(mk);
+        continue;
+      }
+      if (overlapsExisting(slices)) {
+        overlapMarks.push(mk);
         continue;
       }
       for (const sl of slices) {
@@ -1162,7 +1303,7 @@
         arr.push({ sOff: sl.sOff, eOff: sl.eOff, markId: mk.id });
       }
     }
-    // Apply all accepted marks in reverse offset order per TextNode so offsets never shift
+    // Apply all primary marks in reverse offset order per TextNode so offsets never shift
     for (const [node, ranges] of nodeRanges.entries()) {
       ranges.sort((a, b) => b.sOff - a.sOff);
       for (const rg of ranges) {
@@ -1174,6 +1315,32 @@
         mEl.dataset.markId = rg.markId;
         mEl.title = "Click to comment or remove highlight";
         try { r.surroundContents(mEl); } catch (_) {}
+      }
+    }
+    // Render overlapping/nested marks via native CSS Custom Highlight API (zero DOM mutation, zero orphan loss)
+    if (overlapMarks.length) {
+      const hasCssHl = typeof CSS !== "undefined" && CSS.highlights && typeof Highlight !== "undefined";
+      if (hasCssHl) {
+        const postIdx = _collectNodesTextIndex([el.surface]);
+        const hlRanges = [];
+        for (const mk of overlapMarks) {
+          const exact = mk.exact || mk.text || "";
+          const slices = _matchInTextIndex(postIdx, exact, mk.prefix || "", mk.suffix || "", true);
+          if (!slices) { state.orphanedMarks.push(mk); continue; }
+          for (const sl of slices) {
+            try {
+              const r = document.createRange();
+              r.setStart(sl.node, sl.sOff);
+              r.setEnd(sl.node, sl.eOff);
+              hlRanges.push(r);
+            } catch (_) {}
+          }
+        }
+        if (hlRanges.length) {
+          try { CSS.highlights.set("ar-overlap-marks", new Highlight(...hlRanges)); } catch (_) {}
+        }
+      } else {
+        for (const mk of overlapMarks) state.orphanedMarks.push(mk);
       }
     }
     if (slot) {
@@ -1224,8 +1391,12 @@
     el.selPopover.dataset.mode = mode;
     if (el.btnSelMark) el.btnSelMark.textContent = mode === "mark" ? tr("remove_mark", "Remove Mark") : tr("highlight", "Highlight");
     if (el.btnSelComment) el.btnSelComment.textContent = mode === "mark" ? tr("add_note", "Add Note") : tr("comment_selection", "Comment Selection");
-    el.selPopover.style.left = Math.max(12, Math.min(window.innerWidth - 220, rect.left + rect.width / 2 - 92)) + "px";
-    el.selPopover.style.top = Math.max(56, rect.top - 44) + "px";
+    const useDock = window.matchMedia("(pointer: coarse)").matches || window.innerWidth <= 860;
+    el.selPopover.classList.toggle("is-docked", useDock);
+    if (!useDock) {
+      el.selPopover.style.left = Math.max(12, Math.min(window.innerWidth - 220, rect.left + rect.width / 2 - 92)) + "px";
+      el.selPopover.style.top = Math.max(56, rect.top - 44) + "px";
+    }
     el.selPopover.classList.add("show");
   }
 
@@ -1292,6 +1463,9 @@
     const escBlk = CSS.escape(blk);
     const t = el.surface.querySelector(`#${escBlk}`) || el.surface.querySelector(`[data-block-id="${escBlk}"]`) || document.getElementById(blk);
     if (!t) return;
+    const allBlks = Array.from(el.surface.querySelectorAll("[data-block-id]"));
+    const hitIdx = allBlks.findIndex((n) => n === t || n.getAttribute("data-block-id") === blk);
+    if (hitIdx >= 0) state.activeBlockIdx = hitIdx;
     setActiveOutline(blk);
     const pmOverflow = el.paneMain ? getComputedStyle(el.paneMain).overflowY : "visible";
     if (el.paneMain && pmOverflow !== "visible" && el.paneMain.scrollHeight > el.paneMain.clientHeight + 4) {
@@ -1390,6 +1564,10 @@
     if (jp) jumpTo(jp.getAttribute("data-jump-block"));
   });
 
+  const railTabCtrl = document.getElementById("rail-tab-control");
+  if (railTabCtrl) railTabCtrl.addEventListener("change", (e) => {
+    if (e.target.name === "railTab") setRailTab(e.target.value);
+  });
   document.getElementById("view-mode-control").addEventListener("change", (e) => {
     if (e.target.name === "viewMode") { state.viewMode = e.target.value; renderSurface(); }
   });
@@ -1410,11 +1588,28 @@
   });
 
   el.surface.addEventListener("click", (e) => {
+    const stjToggle = e.target.closest("[data-stj-toggle-diff]");
+    if (stjToggle) {
+      const sid = stjToggle.getAttribute("data-stj-toggle-diff");
+      state.stjExpandedDiff[sid] = !state.stjExpandedDiff[sid];
+      renderSurface();
+      return;
+    }
+    const stjVerify = e.target.closest("[data-stj-verify-uid]");
+    if (stjVerify) {
+      verifyAndResolveComment(stjVerify.getAttribute("data-stj-verify-uid"), stjVerify.getAttribute("data-stj-item-id"));
+      return;
+    }
+    const stjFollow = e.target.closest("[data-stj-followup-uid]");
+    if (stjFollow) {
+      startFollowupOnComment(stjFollow.getAttribute("data-stj-followup-uid"));
+      return;
+    }
     if (e.target.closest("#btn-stj-approve-all")) {
       for (const it of buildStillToJudge(META.latest)) state.stjApproved[it.id] = true;
       saveStjApproved();
       renderSurface();
-      showToast("All items verified");
+      showToast(tr("verified_resolved_toast", "Verified & resolved"));
       return;
     }
     const rmOrph = e.target.closest("[data-rm-orphan-mark]");
@@ -1468,12 +1663,10 @@
     if (e.target && e.target.closest && e.target.closest("mark.user-mark")) return;
     hideSelPopover();
   });
-  document.addEventListener("mouseup", (e) => {
-    if (el.selPopover && el.selPopover.contains(e.target)) return;
-    if (e.target && e.target.closest && e.target.closest("mark.user-mark")) return;
+  const captureCurrentSelection = (autoMark) => {
     const sel = window.getSelection();
     const txt = sel ? sel.toString().trim() : "";
-    if (!txt || txt.length < 2 || !sel.rangeCount) return;
+    if (!txt || txt.length < 2 || !sel.rangeCount) { hideSelPopover(); return; }
     const range = sel.getRangeAt(0);
     const anc = range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
     if (!anc || !el.surface.contains(anc)) { hideSelPopover(); return; }
@@ -1502,7 +1695,6 @@
         }
       }
       if (startPos < 0) {
-        // Fallback when range.startContainer is an Element node
         const pre = document.createRange();
         const rootNode = ctxList.find((c) => c.contains(range.startContainer)) || el.surface;
         pre.setStart(rootNode, 0);
@@ -1512,7 +1704,6 @@
         startPos = (baseSeg ? baseSeg.start : 0) + preNorm.length;
       }
       if (startPos >= 0) {
-        // Align startPos cleanly to the actual normalized exact substring near startPos
         const near = full.indexOf(exact, Math.max(0, startPos - 4));
         const hitPos = (near >= 0 && Math.abs(near - startPos) <= 8) ? near : startPos;
         prefix = full.slice(Math.max(0, hitPos - 32), hitPos);
@@ -1520,20 +1711,37 @@
       }
     } catch (_) {}
     const draft = { text: exact, exact, prefix, suffix, block_id: blkId };
-    if (state.markBrushOn) {
+    if (autoMark && state.markBrushOn) {
       sel.removeAllRanges();
       const mk = addMarkFromDraft(draft);
       if (mk) {
         state.selDraft = { text: mk.text, block_id: mk.block_id, mark_id: mk.id };
         const painted = el.surface.querySelector(`mark.user-mark[data-mark-id="${CSS.escape(mk.id)}"]`);
         showSelPopoverAt(painted ? painted.getBoundingClientRect() : r, "mark");
-        showToast("Highlighted");
+        showToast(tr("highlight", "Highlight"));
       }
       return;
     }
     state.selDraft = draft;
     showSelPopoverAt(r, "select");
+  };
+  document.addEventListener("mouseup", (e) => {
+    if (el.selPopover && el.selPopover.contains(e.target)) return;
+    if (e.target && e.target.closest && e.target.closest("mark.user-mark")) return;
+    captureCurrentSelection(true);
   });
+  let selChangeTimer = null;
+  document.addEventListener("selectionchange", () => {
+    clearTimeout(selChangeTimer);
+    selChangeTimer = setTimeout(() => {
+      if (el.selPopover && el.selPopover.classList.contains("show") && el.selPopover.dataset.mode === "mark") return;
+      captureCurrentSelection(false);
+    }, 150);
+  });
+  document.addEventListener("touchend", (e) => {
+    if (el.selPopover && el.selPopover.contains(e.target)) return;
+    setTimeout(() => captureCurrentSelection(false), 120);
+  }, { passive: true });
   if (el.btnSelMark) el.btnSelMark.addEventListener("click", () => {
     const mode = el.selPopover ? el.selPopover.dataset.mode : "select";
     if (mode === "mark" && state.selDraft && state.selDraft.mark_id) {
@@ -1909,8 +2117,9 @@
   document.getElementById("btn-open-inspector").addEventListener("click", () => { renderInspector(); el.inspector.showModal(); });
   document.getElementById("btn-close-inspector").addEventListener("click", () => el.inspector.close());
   document.getElementById("btn-close-lightbox").addEventListener("click", () => el.lightbox.close());
+  if (el.btnCloseShortcuts && el.shortcutsDialog) el.btnCloseShortcuts.addEventListener("click", () => el.shortcutsDialog.close());
   document.getElementById("payload-tab-control").addEventListener("change", (e) => { if (e.target.name === "payloadTab") { state.payloadTab = e.target.value; renderInspector(); } });
-  document.getElementById("btn-copy-dialog").addEventListener("click", () => navigator.clipboard.writeText(el.dialogCode.textContent).then(() => showToast("Copied")).catch(() => showToast("Clipboard unavailable")));
+  document.getElementById("btn-copy-dialog").addEventListener("click", () => navigator.clipboard.writeText(el.dialogCode.textContent).then(() => showToast(tr("toast_copied", "Copied"))).catch(() => showToast(tr("toast_clipboard_err", "Clipboard unavailable"))));
   document.getElementById("btn-reset-draft").addEventListener("click", () => { try { localStorage.removeItem(DRAFT_KEY); localStorage.removeItem(COMPOSER_DRAFT_KEY); } catch (_) {} location.reload(); });
 
   el.btnToggleRail.addEventListener("click", () => setRailOpen(!el.paneRail.classList.contains("is-open"), false));
@@ -1919,7 +2128,7 @@
     try { localStorage.setItem(PKEY, next ? "1" : "0"); } catch (_) {}
     syncPinRailBtn();
     if (next) setRailOpen(true, false);
-    showToast(next ? "Review rail pinned" : "Review rail unpinned");
+    showToast(next ? tr("toast_rail_pinned", "Review rail pinned") : tr("toast_rail_unpinned", "Review rail unpinned"));
   });
   el.btnCloseRail.addEventListener("click", () => setRailOpen(false, false));
   el.railBackdrop.addEventListener("click", () => setRailOpen(false, false));
@@ -1934,7 +2143,7 @@
     document.body.classList.toggle("mark-brush-on", state.markBrushOn);
     el.btnToggleMarkMode.classList.toggle("is-active", state.markBrushOn);
     el.btnToggleMarkMode.setAttribute("aria-pressed", state.markBrushOn ? "true" : "false");
-    showToast(state.markBrushOn ? "Highlighter mode enabled" : "Highlighter mode off");
+    showToast(state.markBrushOn ? tr("toast_mark_on", "Highlighter mode enabled") : tr("toast_mark_off", "Highlighter mode off"));
   };
   el.btnToggleMarkMode.addEventListener("click", toggleMarkBrush);
   el.btnFontDec.addEventListener("click", () => stepFontScale(-1));
@@ -1976,16 +2185,77 @@
       if (!(r.top <= ev.clientY && ev.clientY <= r.bottom && r.left <= ev.clientX && ev.clientX <= r.right)) d.close();
     }));
   }
+  const stepOpenComment = (delta) => {
+    const open = openComments();
+    if (!open.length) { showToast(tr("no_open_comments", "No open comments yet.")); return; }
+    let idx = open.findIndex((c) => c.uid === state.focusedCommentUid);
+    if (idx < 0) idx = delta > 0 ? 0 : open.length - 1;
+    else idx = (idx + delta + open.length) % open.length;
+    const tgt = open[idx];
+    state.focusedCommentUid = tgt.uid;
+    setRailOpen(true, false);
+    setRailTab("comments");
+    renderComments();
+    if (tgt.block_id) jumpTo(tgt.block_id);
+    const card = el.commentList && el.commentList.querySelector(`[data-comment-uid="${CSS.escape(tgt.uid)}"]`);
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
   document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); saveAndCopy(); return; }
-    if (e.key === "Escape" && el.paneRail.classList.contains("is-open") && !el.inspector.open && !el.lightbox.open) { e.preventDefault(); setRailOpen(false, false); return; }
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = (e.target && e.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) return;
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(e.target && e.target.isContentEditable);
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); saveAndCopy(); return; }
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); saveAndCopy(); return; }
+    if (e.key === "Escape") {
+      // Two-stage Escape: blur input first without closing review rail
+      if (inField && typeof e.target.blur === "function") { e.preventDefault(); e.target.blur(); return; }
+      if (el.shortcutsDialog && el.shortcutsDialog.open) { e.preventDefault(); el.shortcutsDialog.close(); return; }
+      if (el.paneRail.classList.contains("is-open") && !el.inspector.open && !el.lightbox.open) { e.preventDefault(); setRailOpen(false, false); return; }
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (inField) return;
     const blocks = Array.from(el.surface.querySelectorAll("[data-block-id]"));
-    if (e.key === "j" && blocks.length) { state.activeBlockIdx = Math.min(blocks.length - 1, state.activeBlockIdx + 1); jumpTo(blocks[state.activeBlockIdx].getAttribute("data-block-id")); }
-    else if (e.key === "k" && blocks.length) { state.activeBlockIdx = Math.max(0, state.activeBlockIdx - 1); jumpTo(blocks[state.activeBlockIdx].getAttribute("data-block-id")); }
-    else if (e.key === "c" || e.key === "C") { e.preventDefault(); const opening = !el.paneRail.classList.contains("is-open"); setRailOpen(opening, opening); }
+    if (e.key === "?" && el.shortcutsDialog) {
+      e.preventDefault();
+      if (el.shortcutsDialog.open) el.shortcutsDialog.close();
+      else el.shortcutsDialog.showModal();
+    } else if (e.key === "j" && blocks.length) {
+      state.activeBlockIdx = Math.min(blocks.length - 1, state.activeBlockIdx + 1);
+      jumpTo(blocks[state.activeBlockIdx].getAttribute("data-block-id"));
+    } else if (e.key === "k" && blocks.length) {
+      state.activeBlockIdx = Math.max(0, state.activeBlockIdx - 1);
+      jumpTo(blocks[state.activeBlockIdx].getAttribute("data-block-id"));
+    } else if (e.key === "n") {
+      e.preventDefault(); stepOpenComment(1);
+    } else if (e.key === "p") {
+      e.preventDefault(); stepOpenComment(-1);
+    } else if (e.key === "r") {
+      const open = openComments();
+      const cur = open.find((c) => c.uid === state.focusedCommentUid) || open[0];
+      if (cur) {
+        e.preventDefault();
+        verifyAndResolveComment(cur.uid);
+        const rem = openComments();
+        state.focusedCommentUid = rem.length ? rem[0].uid : null;
+        renderComments();
+      }
+    } else if (e.key === "f") {
+      const open = openComments();
+      const cur = open.find((c) => c.uid === state.focusedCommentUid) || open[0];
+      if (cur) { e.preventDefault(); startFollowupOnComment(cur.uid); }
+    } else if (e.key >= "1" && e.key <= "9") {
+      const vObj = BAKED.versions["v" + META.latest] || {};
+      const decs = vObj.decisions || [];
+      const optIdx = parseInt(e.key, 10) - 1;
+      if (decs.length) {
+        const targetDec = decs.find((d) => !state.decisions[d.id]) || decs[0];
+        if (targetDec && targetDec.options && targetDec.options[optIdx]) {
+          e.preventDefault();
+          setDecision(targetDec.id, targetDec.options[optIdx].value);
+        }
+      }
+    } else if (e.key === "c" || e.key === "C") { e.preventDefault(); const opening = !el.paneRail.classList.contains("is-open"); setRailOpen(opening, opening); }
     else if (e.key === "w" || e.key === "W") { e.preventDefault(); toggleWideReading(); }
     else if (e.key === "t" || e.key === "T") { e.preventDefault(); toggleTreeDesktop(); }
     else if (e.key === "m" || e.key === "M") { e.preventDefault(); toggleMarkBrush(); }
