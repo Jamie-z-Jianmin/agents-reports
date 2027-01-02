@@ -82,3 +82,17 @@ def test_trilingual_i18n_key_parity() -> None:
         loc_keys = set(bundles[loc].keys())
         assert loc_keys == en_keys, f"i18n key mismatch in {loc}: missing={en_keys - loc_keys}, extra={loc_keys - en_keys}"
         assert all(str(v).strip() for v in bundles[loc].values())
+
+
+def test_rail_decision_card_overflow_wrap_guard() -> None:
+    """Regression (#4): right-rail decision options & titles must enforce min-width:0 + overflow-wrap:anywhere."""
+    css_path = Path(compiler.__file__).resolve().parent / "assets" / "shared.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert ".rail-card-head > span" in css
+    assert ".rail-dec-opt > span:not(.rail-radio-dot)" in css
+    opt_block = css.split(".rail-dec-opt {", 1)[1].split("}", 1)[0]
+    assert "min-width: 0" in opt_block
+    assert "overflow-wrap: anywhere" in opt_block
+    span_block = css.split(".rail-dec-opt > span:not(.rail-radio-dot) {", 1)[1].split("}", 1)[0]
+    assert "min-width: 0" in span_block
+    assert "overflow-wrap: anywhere" in span_block
