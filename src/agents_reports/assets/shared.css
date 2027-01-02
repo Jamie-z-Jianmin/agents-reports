@@ -247,12 +247,12 @@
   .toc-badge { font-size: 0.72rem; font-weight: 600; color: var(--status-review-fg); background: var(--status-review-bg); padding: 0 6px; border-radius: var(--radius-pill); flex-shrink: 0; }
 
   .l-foot {
-    flex-shrink: 0; border-top: 1px solid var(--border-subtle); margin: 0 10px; padding: 8px 2px 2px;
-    display: flex; align-items: center; justify-content: space-between; gap: 2px; background: transparent;
+    flex-shrink: 0; border-top: 1px solid var(--border-subtle); margin: 0 10px; padding: 6px 2px 4px;
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 2px; background: transparent;
   }
   .l-tool-btn {
     border: none; background: transparent; color: var(--text-secondary); border-radius: 8px;
-    padding: 5px 7px; font-size: var(--text-xs); font-weight: 500; cursor: pointer; white-space: nowrap;
+    padding: 4px 6px; font-size: var(--text-xs); font-weight: 500; cursor: pointer; white-space: nowrap; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
     transition: background-color 140ms var(--ease), color 140ms var(--ease);
   }
@@ -350,7 +350,7 @@
   .btn-quiet:hover { background: var(--bg-hover); color: var(--ink-heading); border-color: var(--border-strong); }
   .btn-quiet.is-active { background: var(--bg-pill-active); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
 
-  .btn-link { background: none; border: none; border-bottom: 1px solid var(--link-underline); padding: 1px 0; font-size: var(--text-xs); color: var(--link-fg); cursor: pointer; font-weight: 500; text-decoration: none; transition: color 140ms var(--ease), border-color 140ms var(--ease); }
+  .btn-link { background: none; border: none; border-bottom: 1px solid var(--link-underline); padding: 1px 0; font-size: var(--text-xs); color: var(--link-fg); cursor: pointer; font-weight: 500; text-decoration: none; white-space: nowrap; flex-shrink: 0; transition: color 140ms var(--ease), border-color 140ms var(--ease); }
   .btn-link:hover { color: var(--ink-heading); border-bottom-color: var(--ink-heading); }
   .btn-link.is-danger { color: var(--text-muted); border-bottom-color: transparent; }
   .btn-link.is-danger:hover { color: var(--status-danger-fg); border-bottom-color: var(--status-danger-fg); }
@@ -508,7 +508,7 @@
   .metric-cell {
     padding: 14px 16px; border-radius: var(--radius-md); background: var(--glass-pane);
     border: 1px solid var(--border-subtle);
-    display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere;
+    display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: break-word; word-break: normal;
   }
   .metric-label { font-size: var(--text-xs); color: var(--text-secondary); }
   .metric-value { font-size: 1.25rem; line-height: 1.25; font-weight: 600; letter-spacing: -0.02em; color: var(--ink-heading); }
@@ -956,7 +956,7 @@
   }
   @media (max-width: 860px) {
     html, body { overflow: auto; }
-    .shelf-shell, .workbench-3 { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100dvh; padding: 0; overflow-x: clip; overflow-y: visible; }
+    .shelf-shell, .workbench-3, .workbench-3.rail-open, .workbench-3.tree-collapsed, .workbench-3.tree-collapsed.rail-open { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100dvh; padding: 0; overflow-x: clip; overflow-y: visible; }
     .shelf-topbar { padding: 0 12px; gap: 10px; }
     .shelf-rail, .pane-tree { display: none; background: var(--bg-surface); }
     .shelf-rail.is-open, .pane-tree.is-open { display: flex; position: fixed; inset: 0 auto 0 0; width: min(296px, 88vw); z-index: 45; box-shadow: var(--float-shadow); padding: 8px 10px 16px; }

@@ -54,6 +54,7 @@
   const nowIso = () => new Date().toISOString();
   const mkUid = (actor) => nowIso().replace(/[-:.]/g, "").slice(0, 15) + "Z-" + actor + "-" + Math.random().toString(16).slice(2, 6);
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const safeNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
   const fmtDateTime = (raw) => {
     const s = String(raw || "").trim();
     if (!s) return "";
@@ -115,9 +116,11 @@
 
   const state = {
     status: META.status || "reviewing",
+    rev: Number(BAKED.rev || 0),
     owner_seq: BAKED.owner_seq || 1,
     decisions: clone(BAKED.decisions || {}),
     comments: clone(BAKED.comments || []),
+    deletedMarkUids: clone(BAKED.deleted_mark_uids || []),
     deletedCommentUids: clone(BAKED.deleted_comment_uids || []),
     marks: clone(BAKED.marks || []),
     pendingEventUids: [],
@@ -420,6 +423,7 @@
     applied_event_uids: Array.from(new Set([...APPLIED, ...state.pendingEventUids])),
     comments: state.comments,
     deleted_comment_uids: state.deletedCommentUids,
+    deleted_mark_uids: state.deletedMarkUids,
     marks: state.marks
   });
   const buildShortCmd = () => {
@@ -505,11 +509,23 @@
           patch: buildPatchObj(),
           dispatch: !!dispatch,
           short_cmd: cmd,
-          client_send_id: state.pendingClientSendId
+          client_send_id: state.pendingClientSendId,
+          expected_rev: state.rev
         })
       });
       const data = await r.json();
+      if (r.status === 409 && data && data.conflict) {
+        saveDraft(decisionEuids);
+        state.pendingClientSendId = null;
+        if (el.btnReload) {
+          el.btnReload.textContent = data.disk_latest ? `Load v${data.disk_latest}` : tr("load_new", "Load latest");
+          el.btnReload.style.display = "";
+        }
+        showToast(data.error || "Conflict: report changed externally; reload to merge");
+        return;
+      }
       if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      if (typeof data.rev === "number") state.rev = data.rev;
       try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
       state.pendingEventUids = [];
       state.pendingClientSendId = null;
@@ -758,7 +774,12 @@
         const bid = String(ob.block_id || "");
         const isAnn = annIds.has(bid) || (ob.decision_id && annIds.has(`dec:${ob.decision_id}`));
         const quotes = annQuotes.get(bid) || [];
-        const rescued = quotes.some((q) => { const nq = normStr(q); return nq && newFullNorm.includes(nq); });
+        const rescued = quotes.some((q) => {
+          const nq = normStr(q);
+          if (nq.length < 16) return false;
+          const first = newFullNorm.indexOf(nq);
+          return first >= 0 && newFullNorm.indexOf(nq, first + 1) < 0;
+        });
         const isGone = Boolean(isAnn && !rescued);
         counts.removed++;
         const entry = {
@@ -1046,11 +1067,11 @@
     el.commentList.innerHTML = visible.map((c) => {
       const last = latestEv(c);
       const res = last.state === "resolved";
-      const firstNote = (c.events[0] && c.events[0].note) || "";
+      const firstNote = (Array.isArray(c.events) && c.events[0] && c.events[0].note) || "";
       let pinTxt = "";
       if (c.pin) {
         const tags = [];
-        if (c.pin.x != null) tags.push(`(${c.pin.x}%, ${c.pin.y}%)`);
+        if (c.pin.x != null) tags.push(`(${safeNum(c.pin.x)}%, ${safeNum(c.pin.y)}%)`);
         if (c.pin.box) tags.push("box");
         if (c.pin.strokes && c.pin.strokes.length) tags.push(`pen x${c.pin.strokes.length}`);
         pinTxt = tags.length ? " · " + tags.join(" + ") : "";
@@ -1064,7 +1085,7 @@
       }).join("")}</div>` : "";
       const assetBtn = c.pin && c.pin.asset ? `<button type="button" class="btn-link" data-open-asset="${esc(c.pin.asset)}">${esc(tr("view_pin", "View Pin"))}</button>` : "";
       return `<article class="comment-item ${res ? "resolved" : ""}">
-        <div class="comment-top"><span class="comment-num">${esc(c.short_id)}</span><span class="comment-meta">@${esc(c.assignee)} · v${c.version}${pinTxt}</span></div>
+        <div class="comment-top"><span class="comment-num">${esc(c.short_id)}</span><span class="comment-meta">@${esc(c.assignee)} · v${safeNum(c.version)}${esc(pinTxt)}</span></div>
         ${quoteHtml}
         <p class="comment-text" data-jump-block="${esc(c.block_id)}" title="${esc(tr("jump", "Jump"))}">${esc(firstNote)}</p>
         ${attHtml}
@@ -1102,54 +1123,109 @@
     });
   }
 
-  function highlightInContainer(container, targetText, markId, prefix, suffix, requireUnique) {
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  function _normMarkWs(s) {
+    return String(s || "").replace(/\s+/g, " ");
+  }
+
+  function _collectNodesTextIndex(containers) {
     const segments = [];
     let full = "";
-    let n;
-    while ((n = walker.nextNode())) {
-      const pe = n.parentElement;
-      if (!pe || pe.closest("script, style, button, .anchor-trigger, mark.user-mark")) continue;
-      const val = n.nodeValue || "";
-      if (!val) continue;
-      segments.push({ node: n, start: full.length, end: full.length + val.length });
-      full += val;
+    const list = Array.isArray(containers) ? containers : [containers];
+    let prevCell = null;
+    for (const container of list) {
+      if (!container) continue;
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = walker.nextNode())) {
+        const pe = n.parentElement;
+        if (!pe || pe.closest("script, style, button, .anchor-trigger")) continue;
+        const raw = n.nodeValue || "";
+        if (!raw) continue;
+        const curCell = pe.closest("td, th");
+        if (prevCell && curCell && curCell !== prevCell && full.length > 0 && !/\s$/.test(full)) {
+          full += " ";
+        }
+        prevCell = curCell;
+        const insideMark = Boolean(pe.closest("mark.user-mark"));
+        let start = full.length;
+        let normVal = "";
+        const map = [];
+        for (let i = 0; i < raw.length; i++) {
+          const ch = raw[i];
+          if (/\s/.test(ch)) {
+            if (normVal.length === 0 ? (full.length > 0 && !/\s$/.test(full)) : normVal[normVal.length - 1] !== " ") {
+              normVal += " ";
+              map.push(i);
+            }
+          } else {
+            normVal += ch;
+            map.push(i);
+          }
+        }
+        if (!normVal) continue;
+        segments.push({ node: n, start, end: start + normVal.length, map, rawLen: raw.length, insideMark });
+        full += normVal;
+      }
+      if (full.length > 0 && !/\s$/.test(full)) full += " ";
     }
-    if (!full || !targetText) return false;
+    return { segments, full };
+  }
+
+  function highlightInContainers(containers, targetText, markId, prefix, suffix) {
+    const normTarget = _normMarkWs(targetText).trim();
+    if (!normTarget) return false;
+    const normPfx = _normMarkWs(prefix || "");
+    const normSfx = _normMarkWs(suffix || "");
+    const { segments, full } = _collectNodesTextIndex(containers);
+    if (!full) return false;
     const positions = [];
-    let pos = full.indexOf(targetText);
+    let pos = full.indexOf(normTarget);
     while (pos >= 0) {
       positions.push(pos);
-      pos = full.indexOf(targetText, pos + 1);
+      pos = full.indexOf(normTarget, pos + 1);
     }
     if (!positions.length) return false;
     let idx = positions[0];
-    if (prefix || suffix) {
+    if (positions.length > 1) {
+      if (!normPfx && !normSfx) return false;
       let bestScore = -1;
+      let tieCount = 0;
       for (const p of positions) {
         let sc = 0;
-        if (prefix) {
-          const before = full.slice(Math.max(0, p - prefix.length), p);
-          if (before === prefix) sc += prefix.length * 2;
-          else if (before.endsWith(prefix.slice(-Math.min(12, prefix.length)))) sc += 10;
+        if (normPfx) {
+          const before = full.slice(Math.max(0, p - normPfx.length), p);
+          if (before === normPfx) sc += normPfx.length * 2;
+          else {
+            const tail = normPfx.slice(-Math.min(12, normPfx.length)).trim();
+            if (tail.length >= 4 && before.endsWith(tail)) sc += tail.length;
+          }
         }
-        if (suffix) {
-          const after = full.slice(p + targetText.length, p + targetText.length + suffix.length);
-          if (after === suffix) sc += suffix.length * 2;
-          else if (after.startsWith(suffix.slice(0, Math.min(12, suffix.length)))) sc += 10;
+        if (normSfx) {
+          const after = full.slice(p + normTarget.length, p + normTarget.length + normSfx.length);
+          if (after === normSfx) sc += normSfx.length * 2;
+          else {
+            const head = normSfx.slice(0, Math.min(12, normSfx.length)).trim();
+            if (head.length >= 4 && after.startsWith(head)) sc += head.length;
+          }
         }
-        if (sc > bestScore) { bestScore = sc; idx = p; }
+        if (sc > bestScore) { bestScore = sc; idx = p; tieCount = 1; }
+        else if (sc === bestScore) { tieCount += 1; }
       }
-      if (requireUnique && positions.length > 1 && bestScore <= 0) return false;
-    } else if (requireUnique && positions.length > 1) {
-      return false;
+      // Strict zero-silent-mis-anchor invariant: reject zero-score or tied ambiguous duplicates
+      if (bestScore <= 0 || tieCount > 1) return false;
     }
-    const endIdx = idx + targetText.length;
+    const endIdx = idx + normTarget.length;
     const hits = segments.filter((s) => s.end > idx && s.start < endIdx);
+    if (!hits.length) return false;
+    // Do not jump or corrupt already-marked overlapping ranges; surface explicitly as detached
+    if (hits.some((s) => s.insideMark)) return false;
     for (let i = hits.length - 1; i >= 0; i--) {
       const seg = hits[i];
-      const sOff = Math.max(0, idx - seg.start);
-      const eOff = Math.min(seg.node.nodeValue.length, endIdx - seg.start);
+      const nStart = Math.max(0, idx - seg.start);
+      const nEnd = Math.min(seg.map.length, endIdx - seg.start);
+      if (nEnd <= nStart) continue;
+      const sOff = seg.map[nStart];
+      const eOff = nEnd < seg.map.length ? seg.map[nEnd] : seg.rawLen;
       if (eOff <= sOff) continue;
       const r = document.createRange();
       r.setStart(seg.node, sOff);
@@ -1160,7 +1236,7 @@
       mEl.title = "Click to comment or remove highlight";
       try { r.surroundContents(mEl); } catch (_) {}
     }
-    return hits.length > 0;
+    return true;
   }
 
   function findBlockContainers(blockId) {
@@ -1182,7 +1258,7 @@
   function applyUserMarks() {
     state.orphanedMarks = [];
     const slot = document.getElementById("orphan-marks-slot");
-    if (!state.marks || !state.marks.length) {
+    if (state.viewMode === "diff" || !state.marks || !state.marks.length) {
       if (slot) slot.innerHTML = "";
       return;
     }
@@ -1193,21 +1269,13 @@
       const sfx = mk.suffix || "";
       let placed = false;
       const blkNodes = findBlockContainers(mk.block_id);
-      // Tier 1: block container + prefix/suffix
-      if (blkNodes.length && (pfx || sfx)) {
-        for (const c of blkNodes) {
-          if (highlightInContainer(c, exact, mk.id, pfx, sfx, false)) { placed = true; break; }
-        }
+      // Tier 1: unified block container search with strict disambiguation (zero sibling mis-anchor)
+      if (blkNodes.length) {
+        placed = highlightInContainers(blkNodes, exact, mk.id, pfx, sfx);
       }
-      // Tier 2: block container exact
-      if (!placed && blkNodes.length) {
-        for (const c of blkNodes) {
-          if (highlightInContainer(c, exact, mk.id, "", "", false)) { placed = true; break; }
-        }
-      }
-      // Tier 3: document-wide unique exact (or prefix/suffix disambiguated)
+      // Tier 2: document-wide strict unique/context-disambiguated fallback
       if (!placed) {
-        placed = highlightInContainer(el.surface, exact, mk.id, pfx, sfx, true);
+        placed = highlightInContainers([el.surface], exact, mk.id, pfx, sfx);
       }
       if (!placed) state.orphanedMarks.push(mk);
     }
@@ -1274,24 +1342,28 @@
     for (const p of pins) {
       if (p.pin.box) {
         const b = p.pin.box;
-        svgParts += `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}"/>`;
+        svgParts += `<rect x="${safeNum(b.x)}" y="${safeNum(b.y)}" width="${safeNum(b.w)}" height="${safeNum(b.h)}"/>`;
       }
       for (const st of p.pin.strokes || []) {
-        if (st.length >= 2) svgParts += `<polyline points="${st.map((pt) => `${pt[0]},${pt[1]}`).join(" ")}"/>`;
+        if (Array.isArray(st) && st.length >= 2) {
+          svgParts += `<polyline points="${st.map((pt) => `${safeNum(pt[0])},${safeNum(pt[1])}`).join(" ")}"/>`;
+        }
       }
     }
     if (state.pendingBox) {
       const b = state.pendingBox;
-      svgParts += `<rect class="is-draft" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}"/>`;
+      svgParts += `<rect class="is-draft" x="${safeNum(b.x)}" y="${safeNum(b.y)}" width="${safeNum(b.w)}" height="${safeNum(b.h)}"/>`;
     }
     for (const st of state.pendingStrokes || []) {
-      if (st.length >= 2) svgParts += `<polyline class="is-draft" points="${st.map((pt) => `${pt[0]},${pt[1]}`).join(" ")}"/>`;
+      if (Array.isArray(st) && st.length >= 2) {
+        svgParts += `<polyline class="is-draft" points="${st.map((pt) => `${safeNum(pt[0])},${safeNum(pt[1])}`).join(" ")}"/>`;
+      }
     }
     let html = `<div class="lightbox-canvas ${zCls}" id="lightbox-canvas"><img src="${esc(src)}" alt="${esc(state.lightboxAsset.title)}"><svg class="lb-svg-overlay" id="lb-svg-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">${svgParts}</svg>`;
     for (const p of pins) {
-      if (p.pin.x != null && p.pin.y != null) html += `<span class="pin-marker" style="left:${p.pin.x}%;top:${p.pin.y}%;">${esc(p.short_id)}</span>`;
+      if (p.pin.x != null && p.pin.y != null) html += `<span class="pin-marker" style="left:${safeNum(p.pin.x)}%;top:${safeNum(p.pin.y)}%;">${esc(p.short_id)}</span>`;
     }
-    if (state.pendingPin) html += `<span class="pin-marker" style="left:${state.pendingPin.x}%;top:${state.pendingPin.y}%;">+</span>`;
+    if (state.pendingPin) html += `<span class="pin-marker" style="left:${safeNum(state.pendingPin.x)}%;top:${safeNum(state.pendingPin.y)}%;">+</span>`;
     html += `</div>`;
     el.lbStage.innerHTML = html;
     if (el.btnLightboxZoom) {
@@ -1515,15 +1587,39 @@
       const heads = Array.from(el.surface.querySelectorAll(".spec-section-head[data-block-id]"));
       for (const h of heads) { if (h.getBoundingClientRect().top <= r.top + 20) blkId = h.getAttribute("data-block-id"); }
     }
-    const exact = txt.slice(0, 180);
+    const exact = _normMarkWs(txt).trim().slice(0, 180);
     let prefix = "", suffix = "";
     try {
-      const blockRoot = anc.closest("p, li, td, th, blockquote, .decision-note, section") || el.surface;
-      const fullTxt = blockRoot.textContent || "";
-      const hitPos = fullTxt.indexOf(exact);
-      if (hitPos >= 0) {
-        prefix = fullTxt.slice(Math.max(0, hitPos - 32), hitPos);
-        suffix = fullTxt.slice(hitPos + exact.length, hitPos + exact.length + 32);
+      const blkNodes = findBlockContainers(blkId);
+      const ctxList = blkNodes.length ? blkNodes : [el.surface];
+      const { segments, full } = _collectNodesTextIndex(ctxList);
+      let startPos = -1;
+      for (const seg of segments) {
+        if (seg.node === range.startContainer) {
+          let localIdx = seg.map.length;
+          for (let k = 0; k < seg.map.length; k++) {
+            if (seg.map[k] >= range.startOffset) { localIdx = k; break; }
+          }
+          startPos = seg.start + localIdx;
+          break;
+        }
+      }
+      if (startPos < 0) {
+        // Fallback when range.startContainer is an Element node
+        const pre = document.createRange();
+        const rootNode = ctxList.find((c) => c.contains(range.startContainer)) || el.surface;
+        pre.setStart(rootNode, 0);
+        pre.setEnd(range.startContainer, range.startOffset);
+        const preNorm = _normMarkWs(pre.toString());
+        const baseSeg = segments.find((s) => rootNode.contains(s.node));
+        startPos = (baseSeg ? baseSeg.start : 0) + preNorm.length;
+      }
+      if (startPos >= 0) {
+        // Align startPos cleanly to the actual normalized exact substring near startPos
+        const near = full.indexOf(exact, Math.max(0, startPos - 4));
+        const hitPos = (near >= 0 && Math.abs(near - startPos) <= 8) ? near : startPos;
+        prefix = full.slice(Math.max(0, hitPos - 32), hitPos);
+        suffix = full.slice(hitPos + exact.length, hitPos + exact.length + 32);
       }
     } catch (_) {}
     const draft = { text: exact, exact, prefix, suffix, block_id: blkId };
@@ -1544,7 +1640,9 @@
   if (el.btnSelMark) el.btnSelMark.addEventListener("click", () => {
     const mode = el.selPopover ? el.selPopover.dataset.mode : "select";
     if (mode === "mark" && state.selDraft && state.selDraft.mark_id) {
-      state.marks = state.marks.filter((m) => m.id !== state.selDraft.mark_id);
+      const rmId = state.selDraft.mark_id;
+      if (!state.deletedMarkUids.includes(rmId)) state.deletedMarkUids.push(rmId);
+      state.marks = state.marks.filter((m) => m.id !== rmId);
       saveDraft(decisionEuids); renderSurface(); showToast("Highlight removed");
     } else if (state.selDraft) {
       if (addMarkFromDraft(state.selDraft)) showToast("Highlighted");
@@ -2147,13 +2245,21 @@
         handleEvent(type, data);
         if (bc) bc.postMessage({ type, payload: data });
       };
+      let isUnloading = false;
+      const markUnloading = () => { isUnloading = true; closeAndRelease(false); };
+      window.addEventListener("beforeunload", markUnloading, { once: true });
+      window.addEventListener("pagehide", markUnloading, { once: true });
       es.addEventListener("ready", (e) => emit("ready", e.data));
       es.addEventListener("bundle_updated", (e) => emit("bundle_updated", e.data));
       es.addEventListener("shelf_updated", (e) => emit("shelf_updated", e.data));
       es.addEventListener("idle-shutdown", () => closeAndRelease(true, "idle-shutdown"));
       es.addEventListener("evicted", () => closeAndRelease(false, "evicted"));
-      es.onerror = () => closeAndRelease(true, "idle-shutdown");
-      window.addEventListener("pagehide", () => closeAndRelease(false), { once: true });
+      es.onerror = () => {
+        if (isUnloading) { closeAndRelease(false); return; }
+        fetch("/api/health", { cache: "no-store" })
+          .then((res) => closeAndRelease(!res.ok, res.ok ? "transient" : "idle-shutdown"))
+          .catch(() => closeAndRelease(true, "idle-shutdown"));
+      };
     });
     if (navigator.locks && typeof navigator.locks.request === "function") {
       navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});

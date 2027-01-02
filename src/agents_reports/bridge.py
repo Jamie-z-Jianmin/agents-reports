@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import contextlib
 import hashlib
 import hmac
 import html as html_lib
@@ -23,8 +24,10 @@ import os
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -34,11 +37,17 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from agents_reports.compiler import (
     SCHEMA_PATCH,
     SCHEMA_REPORT,
+    _iter_markdown_image_refs,
     atomic_write_json,
     atomic_write_text,
     bundle_lock,
@@ -208,9 +217,12 @@ def validate_md_path(
     blocked_segments: Optional[set[str]] = None,
 ) -> Path:
     """Validate that raw_path is an existing .md/.markdown file inside an explicitly allowed directory."""
-    if not raw_path or "\x00" in raw_path:
-        raise ValueError("Invalid path")
-    p = Path(raw_path).expanduser().resolve()
+    if not raw_path or "\x00" in raw_path or len(raw_path) > 4096:
+        raise ValueError("Invalid or overly long path")
+    try:
+        p = Path(raw_path).expanduser().resolve()
+    except OSError:
+        raise ValueError("Invalid or overly long path") from None
     if p.suffix.lower() not in (".md", ".markdown"):
         raise PermissionError("Only .md / .markdown files are allowed")
     eff_blocked = BLOCKED_SEGMENTS if blocked_segments is None else (BLOCKED_SEGMENTS | blocked_segments)
@@ -218,8 +230,12 @@ def validate_md_path(
         raise PermissionError("Access to sensitive directory is blocked")
     if not _is_within_dirs(p, allowed_dirs):
         raise PermissionError("Path outside explicitly allowlisted directories")
-    if not p.is_file():
-        raise FileNotFoundError(f"File not found: {p}")
+    try:
+        is_file = p.is_file()
+    except OSError:
+        raise ValueError("Invalid or overly long path") from None
+    if not is_file:
+        raise FileNotFoundError(f"File not found: {p.name}")
     return p
 
 
@@ -230,19 +246,21 @@ def validate_md_asset_path(
     blocked_segments: Optional[set[str]] = None,
 ) -> Tuple[Path, str]:
     """Strictly confine Markdown asset reads inside `doc_path.parent` (blocks file://, absolute, and .. escapes)."""
-    if not raw_src or "\x00" in raw_src:
+    if not raw_src or "\x00" in raw_src or len(raw_src) > 4096:
         raise ValueError("Invalid asset path")
     s = raw_src.strip()
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", s):
         raise PermissionError("URI schemes such as file:// are not allowed for local assets")
     clean = s.split("#", 1)[0].split("?", 1)[0]
     unquoted = urllib.parse.unquote(clean)
-    if not unquoted or unquoted.startswith(("/", "~", "\\")):
+    if not unquoted or "\x00" in unquoted or unquoted.startswith(("/", "~", "\\")):
         raise PermissionError("Absolute or home-relative asset paths are not allowed")
-    doc_dir = doc_path.parent.resolve()
-    resolved = (doc_dir / unquoted).resolve()
     try:
+        doc_dir = doc_path.parent.resolve()
+        resolved = (doc_dir / unquoted).resolve()
         resolved.relative_to(doc_dir)
+    except OSError:
+        raise ValueError("Invalid or overly long asset path") from None
     except ValueError:
         raise PermissionError("Asset path escapes document directory")
     eff_blocked = BLOCKED_SEGMENTS if blocked_segments is None else (BLOCKED_SEGMENTS | blocked_segments)
@@ -251,9 +269,36 @@ def validate_md_asset_path(
     ctype = MD_ASSET_MIME.get(resolved.suffix.lower())
     if not ctype:
         raise PermissionError(f"Unsupported asset type: {resolved.suffix}")
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Asset not found: {resolved}")
+    try:
+        is_file = resolved.is_file()
+    except OSError:
+        raise ValueError("Invalid or overly long asset path") from None
+    if not is_file:
+        raise FileNotFoundError(f"Asset not found: {resolved.name}")
     return resolved, ctype
+
+
+@contextlib.contextmanager
+def _md_file_lock(target: Path) -> Iterator[None]:
+    """Cross-process POSIX flock sibling guard for atomic /api/save CAS checks."""
+    lock_path = target.parent / f".{target.name}.ar.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        acquired = True
+        yield
+    finally:
+        try:
+            if acquired and fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def atomic_write_md(target: Path, content: str) -> None:
@@ -869,12 +914,25 @@ class BridgeHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b": connected\nevent: ready\ndata: {\"ok\":true}\n\n")
             self.wfile.flush()
+            last_keepalive = time.monotonic()
             while not self.server.sse_shutdown.is_set():
                 try:
-                    item = q.get(timeout=15.0)
+                    item = q.get(timeout=0.25)
                 except queue.Empty:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
+                    # Detect client TCP FIN/EOF promptly (<250ms) so closed leaders never linger 15s
+                    try:
+                        readable, _, _ = select.select([self.connection], [], [], 0)
+                        if readable:
+                            peek = self.connection.recv(1, socket.MSG_PEEK)
+                            if not peek:
+                                break
+                    except OSError:
+                        break
+                    now_m = time.monotonic()
+                    if now_m - last_keepalive >= 15.0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_keepalive = now_m
                     continue
                 if item is None:
                     break
@@ -882,6 +940,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 frame = f"event: {ev_name}\ndata: {json.dumps(ev_data, ensure_ascii=False)}\n\n".encode("utf-8")
                 self.wfile.write(frame)
                 self.wfile.flush()
+                last_keepalive = time.monotonic()
                 if ev_name in ("evicted", "idle-shutdown"):
                     break
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1020,7 +1079,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         try:
             p = validate_md_path(raw_path, self.server.allowed_dirs, blocked_segments=self.server.blocked_segments)
             st = p.stat()
-            content = p.read_text(encoding="utf-8", errors="replace")
+            raw_bytes = p.read_bytes()
+            content = raw_bytes.decode("utf-8", errors="replace")
+            content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         except FileNotFoundError as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
             return
@@ -1036,6 +1097,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "path": str(p),
             "content": content,
             "mtime_ns": str(st.st_mtime_ns),
+            "content_sha256": content_sha256,
             "mtime_str": mtime_str,
         })
 
@@ -1047,7 +1109,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         raw_path = str(body.get("path") or "")
         content = body.get("content")
-        expected_mtime_ns = str(body.get("expected_mtime_ns") or "")
+        expected_mtime_ns = str(body.get("expected_mtime_ns") or "").strip()
+        expected_sha256 = str(body.get("expected_sha256") or "").strip().lower()
         force = bool(body.get("force", False))
         render_inline = bool(body.get("render_inline", False))
         if not isinstance(content, str):
@@ -1064,40 +1127,60 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         inline_payload: Dict[str, Any] = {}
         with self.server.write_lock:
-            st_now = p.stat()
-            if not force and expected_mtime_ns and str(st_now.st_mtime_ns) != expected_mtime_ns:
-                disk_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st_now.st_mtime))
-                self._send_json(409, {
-                    "ok": False,
-                    "conflict": True,
-                    "error": f"File modified externally at {disk_str}",
-                    "disk_mtime_ns": str(st_now.st_mtime_ns),
-                    "disk_mtime_str": disk_str,
-                })
-                return
-            try:
-                atomic_write_md(p, content)
-                st_new = p.stat()
-                mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st_new.st_mtime))
-                if render_inline:
-                    compiled = compile_standalone_md_body(p, qlmd_bin=self.server.qlmd_bin, http_mode=True)
-                    self.server.recent_docs.record(p, title=compiled["title"], mtime_str=mtime_str)
-                    inline_payload = {
-                        "title": compiled["title"],
-                        "body_html": compiled["body_html"],
-                        "headings": compiled["headings"],
-                        "has_mermaid": compiled["has_mermaid"],
-                        "has_math": compiled["has_math"],
-                    }
-            except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
-                return
+            with _md_file_lock(p):
+                st_now = p.stat()
+                disk_bytes = p.read_bytes()
+                disk_sha = hashlib.sha256(disk_bytes).hexdigest()
+                if not force:
+                    if not expected_mtime_ns and not expected_sha256:
+                        disk_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st_now.st_mtime))
+                        self._send_json(409, {
+                            "ok": False,
+                            "conflict": True,
+                            "error": "Missing expected_mtime_ns or expected_sha256 for optimistic concurrency check",
+                            "disk_mtime_ns": str(st_now.st_mtime_ns),
+                            "disk_sha256": disk_sha,
+                            "disk_mtime_str": disk_str,
+                        })
+                        return
+                    mtime_mismatch = bool(expected_mtime_ns and str(st_now.st_mtime_ns) != expected_mtime_ns)
+                    sha_mismatch = bool(expected_sha256 and disk_sha != expected_sha256)
+                    if mtime_mismatch or sha_mismatch:
+                        disk_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st_now.st_mtime))
+                        self._send_json(409, {
+                            "ok": False,
+                            "conflict": True,
+                            "error": f"File modified externally at {disk_str}",
+                            "disk_mtime_ns": str(st_now.st_mtime_ns),
+                            "disk_sha256": disk_sha,
+                            "disk_mtime_str": disk_str,
+                        })
+                        return
+                try:
+                    atomic_write_md(p, content)
+                    st_new = p.stat()
+                    new_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st_new.st_mtime))
+                    if render_inline:
+                        compiled = compile_standalone_md_body(p, qlmd_bin=self.server.qlmd_bin, http_mode=True)
+                        self.server.recent_docs.record(p, title=compiled["title"], mtime_str=mtime_str)
+                        inline_payload = {
+                            "title": compiled["title"],
+                            "body_html": compiled["body_html"],
+                            "headings": compiled["headings"],
+                            "has_mermaid": compiled["has_mermaid"],
+                            "has_math": compiled["has_math"],
+                        }
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
 
         self.server.broadcast_sse("md_updated", {"path": str(p), "mtime_ns": str(st_new.st_mtime_ns)})
         self._send_json(200, {
             "ok": True,
             "path": str(p),
             "mtime_ns": str(st_new.st_mtime_ns),
+            "content_sha256": new_sha,
             "mtime_str": mtime_str,
             **inline_payload,
         })
@@ -1195,12 +1278,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         f"{body_md.lstrip()}"
                     )
                 atomic_write_text(md_dest, promoted_md)
-                for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", promoted_md):
-                    ref = m.group(1).strip()
-                    if ref.startswith(("http://", "https://", "data:")):
+                for ref in _iter_markdown_image_refs(promoted_md):
+                    if ref.startswith(("http://", "https://", "data:", "blob:")):
                         continue
                     try:
-                        img_src, _ctype = validate_md_asset_path(p, ref)
+                        img_src, _ctype = validate_md_asset_path(
+                            p, ref, blocked_segments=self.server.blocked_segments
+                        )
                         dst_img = assets_dir / img_src.name
                         if img_src != dst_img:
                             shutil.copy2(str(img_src), str(dst_img))
@@ -1216,6 +1300,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     delta=[f"Promoted from {_compact_path_display(p)}"],
                     no_ingest=True,
                     workspace=str(p.parent),
+                    hooks=self.server.hooks,
                 )
                 if rc != 0:
                     raise RuntimeError(pub_res.get("error") or f"publish exited with {rc}")
@@ -1239,6 +1324,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": f"Unknown bundle_id: {bid}"})
             return
         meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+        c_obj = load_comments(bdir, bid)
         view_p = bdir / "view.html"
         view_mtime_ns = str(view_p.stat().st_mtime_ns) if view_p.is_file() else ""
         with self.server.jobs_lock:
@@ -1248,6 +1334,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "bundle_id": bid,
             "latest": int(meta.get("latest") or 1),
             "status": str(meta.get("status") or "reviewing"),
+            "rev": int(c_obj.get("rev") or 0),
             "view_mtime_ns": view_mtime_ns,
             "job": job or None,
         })
@@ -1261,6 +1348,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
         dispatch = bool(body.get("dispatch", True))
         client_send_id = str(body.get("client_send_id") or "").strip()[:128]
+        raw_exp_rev = body.get("expected_rev", patch.get("expected_rev") if isinstance(patch, dict) else None)
+        force = bool(body.get("force", False))
+        allow_unseal = bool(body.get("allow_unseal", False))
 
         if not isinstance(patch, dict) or patch.get("schema") not in self.server.accepted_patch_schemas:
             self._send_json(400, {"ok": False, "error": "Invalid patch schema"})
@@ -1284,6 +1374,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     applied_sids = list(base.get("applied_send_ids") or [])
                     meta_p = bdir / "meta.json"
                     meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    cur_latest = int(meta.get("latest") or 1)
+                    cur_status = str(meta.get("status") or "reviewing")
+                    cur_rev = int(base.get("rev") or 0)
                     if client_send_id and client_send_id in applied_sids:
                         self._send_json(200, {
                             "ok": True,
@@ -1291,14 +1384,64 @@ class BridgeHandler(BaseHTTPRequestHandler):
                             "idempotent_replay": True,
                             "bundle_id": bid,
                             "added_events": 0,
-                            "latest": int(meta.get("latest") or 1),
-                            "status": str(meta.get("status") or "reviewing"),
+                            "latest": cur_latest,
+                            "status": cur_status,
+                            "rev": cur_rev,
                             "inspect_cmd": inspect_cmd,
                             "dispatched": False,
                             "route": "idempotent_replay",
                             "delivery_status": str(base.get("last_delivery_status") or "detached_pending"),
                         })
                         return
+
+                    if not force:
+                        # 1. Stale version CAS guard
+                        raw_base_v = patch.get("base_v")
+                        if raw_base_v is not None:
+                            try:
+                                if int(raw_base_v) < cur_latest:
+                                    self._send_json(409, {
+                                        "ok": False,
+                                        "conflict": True,
+                                        "reason": "stale_version",
+                                        "error": f"Stale report version: patch base_v={int(raw_base_v)} < current latest v{cur_latest}",
+                                        "disk_latest": cur_latest,
+                                        "disk_status": cur_status,
+                                        "disk_rev": cur_rev,
+                                    })
+                                    return
+                            except (TypeError, ValueError):
+                                self._send_json(400, {"ok": False, "error": "Invalid base_v"})
+                                return
+                        # 2. Frozen sealed/voided guard (never silently unseal or mutate frozen bundle)
+                        if cur_status in ("sealed", "voided") and not allow_unseal:
+                            self._send_json(409, {
+                                "ok": False,
+                                "conflict": True,
+                                "reason": "bundle_frozen",
+                                "error": f"Bundle is {cur_status}; reload or explicitly reopen before submitting",
+                                "disk_latest": cur_latest,
+                                "disk_status": cur_status,
+                                "disk_rev": cur_rev,
+                            })
+                            return
+                        # 3. Optimistic revision CAS guard
+                        if raw_exp_rev is not None and raw_exp_rev != "":
+                            try:
+                                if int(raw_exp_rev) != cur_rev:
+                                    self._send_json(409, {
+                                        "ok": False,
+                                        "conflict": True,
+                                        "reason": "stale_rev",
+                                        "error": f"Revision conflict: expected rev={int(raw_exp_rev)}, disk rev={cur_rev}",
+                                        "disk_latest": cur_latest,
+                                        "disk_status": cur_status,
+                                        "disk_rev": cur_rev,
+                                    })
+                                    return
+                            except (TypeError, ValueError):
+                                self._send_json(400, {"ok": False, "error": "Invalid expected_rev"})
+                                return
 
                     merged, added = merge_comments_patch(base, patch)
                     if client_send_id:
@@ -1349,6 +1492,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "added_events": added,
             "latest": event["version"],
             "status": event["status"],
+            "rev": int(merged.get("rev") or 0),
             "inspect_cmd": event["inspect_cmd"],
             "dispatched": False,
             "route": "saved_only",

@@ -330,7 +330,15 @@ def diff_blocks_ir(
             bid = str(ob.get("block_id") or "")
             is_annotated = bid in ann_ids or (ob.get("decision_id") and f"dec:{ob['decision_id']}" in ann_ids)
             quotes = ann_quotes.get(bid) or []
-            rescued_by_quote = bool(quotes and any(_norm_text(q) and _norm_text(q) in new_full_norm for q in quotes))
+            rescued_by_quote = bool(
+                quotes
+                and any(
+                    (nq := _norm_text(q))
+                    and len(nq) >= 16
+                    and new_full_norm.count(nq) == 1
+                    for q in quotes
+                )
+            )
             is_gone = bool(is_annotated and not rescued_by_quote)
             counts["removed"] += 1
             entry = {

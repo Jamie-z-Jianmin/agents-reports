@@ -361,6 +361,7 @@
     if (dirtyBadge) dirtyBadge.classList.toggle("is-show", isDirty);
   };
 
+  let loadedSha256 = "";
   const loadDocFromDisk = async () => {
     const res = await fetch(`${apiBase}/api/doc?path=${encodeURIComponent(CFG.path)}`, {
       headers: { [TOKEN_HEADER]: bridgeToken }
@@ -369,6 +370,7 @@
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     loadedText = data.content;
     loadedMtimeNs = String(data.mtime_ns || "");
+    loadedSha256 = String(data.content_sha256 || "");
     if (ta) {
       ta.value = loadedText;
       ta.setSelectionRange(0, 0);
@@ -411,6 +413,7 @@
         path: CFG.path,
         content: ta.value,
         expected_mtime_ns: loadedMtimeNs,
+        expected_sha256: loadedSha256,
         force: Boolean(force),
         render_inline: isHttp
       };
@@ -431,6 +434,7 @@
       isDirty = false;
       loadedText = ta.value;
       loadedMtimeNs = String(data.mtime_ns || "");
+      loadedSha256 = String(data.content_sha256 || "");
       if (conflictBanner) conflictBanner.classList.remove("is-show");
       updateMetrics();
 
@@ -565,8 +569,10 @@
     };
     if (isDormant()) return;
     const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
+    let isUnloading = false;
     const onBus = (type, payload) => {
       if (type === "md_updated" && payload && payload.path === CFG.path && !isDirty && !document.body.classList.contains("md-editing")) {
+        isUnloading = true;
         window.location.reload();
       }
     };
@@ -585,6 +591,9 @@
         }
         resolve();
       };
+      const markUnloading = () => { isUnloading = true; done(false); };
+      window.addEventListener("beforeunload", markUnloading, { once: true });
+      window.addEventListener("pagehide", markUnloading, { once: true });
       es.addEventListener("md_updated", (e) => {
         let data = {};
         try { data = JSON.parse(e.data || "{}"); } catch (_) {}
@@ -593,8 +602,12 @@
       });
       es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
       es.addEventListener("evicted", () => done(false, "evicted"));
-      es.onerror = () => done(true, "idle-shutdown");
-      window.addEventListener("pagehide", () => done(false), { once: true });
+      es.onerror = () => {
+        if (isUnloading) { done(false); return; }
+        fetch("/api/health", { cache: "no-store" })
+          .then((res) => done(!res.ok, res.ok ? "transient" : "idle-shutdown"))
+          .catch(() => done(true, "idle-shutdown"));
+      };
     });
     if (navigator.locks && typeof navigator.locks.request === "function") {
       navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});

@@ -24,7 +24,7 @@ from typing import List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_BINARY_BYTES = 500 * 1024
-SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", "build", ".eggs"}
+SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".hypothesis", "dist", "build", ".eggs"}
 
 FORBIDDEN_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("local-macos-home-path", re.compile(r"/Users/(?!<)[A-Za-z0-9._-]+/")),

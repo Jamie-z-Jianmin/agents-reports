@@ -839,20 +839,82 @@ def preprocess_markdown(raw_md: str) -> Dict[str, Any]:
     }
 
 
-def _audit_version_images(clean_md: str, version_dir: Path, bundle_id: str, vnum: int) -> List[str]:
-    """Deterministic image audit: missing file, 0-byte, magic-bytes mismatch, and duplicate SHA-256 within same version."""
+_CONFINED_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+_COMPILER_BLOCKED_SEGMENTS = frozenset({
+    ".ssh", ".gnupg", ".aws", ".config", ".kube", ".git-credentials",
+})
+_FENCED_CODE_STRIP_RE = re.compile(r"(?m)^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$")
+_INLINE_CODE_STRIP_RE = re.compile(r"`[^`\n]+`")
+
+
+def _iter_markdown_image_refs(raw_md: str) -> List[str]:
+    """Extract local Markdown image refs outside fenced/inline code spans."""
+    stripped = _FENCED_CODE_STRIP_RE.sub("", raw_md or "")
+    stripped = _INLINE_CODE_STRIP_RE.sub("", stripped)
+    refs: List[str] = []
+    for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", stripped):
+        ref = m.group(1).strip()
+        if ref:
+            refs.append(ref)
+    return refs
+
+
+def _resolve_confined_image(
+    base_dir: Path,
+    raw_ref: str,
+    *,
+    blocked_segments: Optional[set[str]] = None,
+) -> Optional[Path]:
+    """Strictly confine local Markdown image resolution inside base_dir and allowed image extensions."""
+    if not raw_ref or "\x00" in raw_ref:
+        return None
+    s = raw_ref.strip()
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", s):
+        return None
+    clean = s.split("#", 1)[0].split("?", 1)[0]
+    unquoted = urllib.parse.unquote(clean)
+    if not unquoted or "\x00" in unquoted or unquoted.startswith(("/", "~", "\\")):
+        return None
+    base_res = base_dir.expanduser().resolve()
+    try:
+        resolved = (base_res / unquoted).resolve()
+        resolved.relative_to(base_res)
+    except (OSError, ValueError):
+        return None
+    eff_blocked = _COMPILER_BLOCKED_SEGMENTS if not blocked_segments else (_COMPILER_BLOCKED_SEGMENTS | set(blocked_segments))
+    if any(seg in eff_blocked for seg in resolved.parts):
+        return None
+    if resolved.suffix.lower() not in _CONFINED_IMG_EXTS:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _audit_version_images(
+    clean_md: str,
+    version_dir: Path,
+    bundle_id: str,
+    vnum: int,
+    *,
+    blocked_segments: Optional[set[str]] = None,
+) -> List[str]:
+    """Deterministic image audit: confinement, missing file, 0-byte, magic-bytes mismatch, and duplicate SHA-256."""
     issues: List[str] = []
     seen_sha: Dict[str, str] = {}
-    for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", clean_md or ""):
-        ref = m.group(1).strip()
-        if not ref or ref.startswith(("http://", "https://", "data:", "blob:")):
+    for ref in _iter_markdown_image_refs(clean_md):
+        if ref.startswith(("http://", "https://", "data:", "blob:")):
             continue
-        rel_clean = urllib.parse.unquote(ref.split("#", 1)[0].split("?", 1)[0])
-        local_img = (version_dir / rel_clean).resolve()
-        if not local_img.is_file():
-            local_img = (version_dir / "assets" / Path(rel_clean).name).resolve()
-        if not local_img.is_file():
-            issues.append(f"[WARN] {bundle_id} v{vnum}: missing local image '{ref}'")
+        local_img = _resolve_confined_image(version_dir, ref, blocked_segments=blocked_segments)
+        if local_img is None:
+            cand_name = Path(urllib.parse.unquote(ref.split("#", 1)[0].split("?", 1)[0])).name
+            if cand_name and "/" not in cand_name and "\\" not in cand_name:
+                local_img = _resolve_confined_image(version_dir / "assets", cand_name, blocked_segments=blocked_segments)
+        if local_img is None:
+            issues.append(f"[WARN] {bundle_id} v{vnum}: missing local image (or disallowed path) '{ref}'")
             continue
         raw = local_img.read_bytes()
         if len(raw) == 0:
@@ -882,6 +944,7 @@ def compile_report_body(
     version_num: int,
     asset_pool: Dict[str, str],
     qlmd_bin: Optional[Path] = None,
+    blocked_segments: Optional[set[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], bool]:
     """Compile clean Markdown -> sanitized HTML + AST headings + Mermaid detection + bound media figures."""
     all_slots = dict(slots)
@@ -920,11 +983,13 @@ def compile_report_body(
                 f'<figcaption class="media-caption"><strong>{html_lib.escape(alt_txt)}</strong>'
                 f"<span>Click to open lightbox and annotate</span></figcaption></button></figure>"
             )
-        rel_clean = urllib.parse.unquote(src)
-        local_img = (version_dir / rel_clean).resolve()
-        if not local_img.is_file():
-            local_img = (version_dir / "assets" / Path(rel_clean).name).resolve()
-        if local_img.is_file():
+        rel_clean = urllib.parse.unquote(src.split("#", 1)[0].split("?", 1)[0])
+        local_img = _resolve_confined_image(version_dir, src, blocked_segments=blocked_segments)
+        if local_img is None:
+            cand_name = Path(rel_clean).name
+            if cand_name and "/" not in cand_name and "\\" not in cand_name:
+                local_img = _resolve_confined_image(version_dir / "assets", cand_name, blocked_segments=blocked_segments)
+        if local_img is not None:
             key, data_uri = encode_image_thumbnail(local_img, max_px=max_px)
             iw, ih = probe_image_dims(local_img)
             dim_attrs = f' width="{iw}" height="{ih}"' if iw > 0 and ih > 0 else ""
@@ -988,12 +1053,84 @@ def _collect_event_uids(comments_obj: Dict[str, Any]) -> List[str]:
     return sorted(uids)
 
 
+def _safe_float_pct(val: Any) -> Optional[float]:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (num == num and 0.0 <= num <= 100.0):
+        return None
+    return round(num, 2)
+
+
+def _sanitize_pin(pin: Any) -> Optional[Dict[str, Any]]:
+    """Strict numeric/schema sanitizer for lightbox image annotations (prevents stored XSS)."""
+    if not isinstance(pin, dict):
+        return None
+    out: Dict[str, Any] = {}
+    asset = pin.get("asset")
+    if isinstance(asset, str) and asset.strip():
+        out["asset"] = asset.strip()[:256]
+    px = _safe_float_pct(pin.get("x"))
+    py = _safe_float_pct(pin.get("y"))
+    if px is not None and py is not None:
+        out["x"] = px
+        out["y"] = py
+    raw_box = pin.get("box")
+    if isinstance(raw_box, dict):
+        bx = _safe_float_pct(raw_box.get("x"))
+        by = _safe_float_pct(raw_box.get("y"))
+        bw = _safe_float_pct(raw_box.get("w"))
+        bh = _safe_float_pct(raw_box.get("h"))
+        if None not in (bx, by, bw, bh):
+            out["box"] = {"x": bx, "y": by, "w": bw, "h": bh}
+    raw_strokes = pin.get("strokes")
+    if isinstance(raw_strokes, list):
+        clean_strokes: List[List[List[float]]] = []
+        for stroke in raw_strokes[:64]:
+            if not isinstance(stroke, list):
+                continue
+            pts: List[List[float]] = []
+            for pt in stroke[:512]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    sx = _safe_float_pct(pt[0])
+                    sy = _safe_float_pct(pt[1])
+                    if sx is not None and sy is not None:
+                        pts.append([sx, sy])
+            if len(pts) >= 2:
+                clean_strokes.append(pts)
+        if clean_strokes:
+            out["strokes"] = clean_strokes
+    return out or None
+
+
+def _sanitize_comment_record(pc: Dict[str, Any]) -> Dict[str, Any]:
+    """Sanitize untrusted comment fields (version, pin geometry) before persistence."""
+    c = json.loads(json.dumps(pc))
+    try:
+        v = int(c.get("version") or 1)
+        c["version"] = v if v >= 1 else 1
+    except (TypeError, ValueError):
+        c["version"] = 1
+    if "pin" in c:
+        clean_pin = _sanitize_pin(c.get("pin"))
+        if clean_pin is not None:
+            c["pin"] = clean_pin
+        else:
+            c.pop("pin", None)
+    return c
+
+
+def _short_id_num(sid: Any) -> int:
+    m = re.match(r"^#(\d+)$", str(sid or "").strip())
+    return int(m.group(1)) if m else 0
+
+
 def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """Deterministically merge patch into base by immutable uid & event_uid (idempotent)."""
+    """Deterministically merge patch into base by immutable uid & event_uid (idempotent, collision-safe)."""
     merged = json.loads(json.dumps(base))
     added_events = 0
 
-    merged["owner_seq"] = max(int(merged.get("owner_seq") or 1), int(patch.get("owner_seq") or 1))
     if isinstance(patch.get("decisions"), dict):
         merged.setdefault("decisions", {}).update(patch["decisions"])
 
@@ -1003,22 +1140,39 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
             applied_set.add(str(eu))
 
     by_uid: Dict[str, Dict[str, Any]] = {}
+    used_short_ids: set[str] = set()
+    max_sid_num = 0
     for c in merged.get("comments") or []:
         if c.get("uid"):
             by_uid[str(c["uid"])] = c
+            sid = str(c.get("short_id") or "").strip()
+            if sid:
+                used_short_ids.add(sid)
+                max_sid_num = max(max_sid_num, _short_id_num(sid))
+
+    next_seq = max(int(merged.get("owner_seq") or 1), max_sid_num + 1)
 
     for pc in patch.get("comments") or []:
+        if not isinstance(pc, dict):
+            continue
         uid = str(pc.get("uid") or "").strip()
         if not uid:
             continue
+        clean_pc = _sanitize_comment_record(pc)
         if uid not in by_uid:
-            new_c = json.loads(json.dumps(pc))
-            for ev in new_c.get("events") or []:
-                if ev.get("event_uid"):
+            req_sid = str(clean_pc.get("short_id") or "").strip()
+            if not req_sid or req_sid in used_short_ids:
+                req_sid = f"#{next_seq}"
+                clean_pc["short_id"] = req_sid
+            used_short_ids.add(req_sid)
+            max_sid_num = max(max_sid_num, _short_id_num(req_sid))
+            next_seq = max(next_seq, max_sid_num + 1)
+            for ev in clean_pc.get("events") or []:
+                if isinstance(ev, dict) and ev.get("event_uid"):
                     applied_set.add(str(ev["event_uid"]))
             applied_set.add(uid)
-            by_uid[uid] = new_c
-            added_events += max(1, len(new_c.get("events") or []))
+            by_uid[uid] = clean_pc
+            added_events += max(1, len(clean_pc.get("events") or []))
             continue
 
         target = by_uid[uid]
@@ -1027,7 +1181,9 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
             for ev in target.get("events") or []
         }
         seen_euids = {str(ev["event_uid"]) for ev in target.get("events") or [] if ev.get("event_uid")}
-        for ev in pc.get("events") or []:
+        for ev in clean_pc.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
             euid = str(ev.get("event_uid") or "")
             if euid and euid in seen_euids:
                 continue
@@ -1041,10 +1197,10 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
                 applied_set.add(euid)
             added_events += 1
         target["events"].sort(key=lambda e: str(e.get("ts") or ""))
-        if isinstance(pc.get("attachments"), list) and pc["attachments"]:
+        if isinstance(clean_pc.get("attachments"), list) and clean_pc["attachments"]:
             cur_atts = list(target.get("attachments") or [])
             seen_att = {str(a.get("id") or a.get("path") or "") for a in cur_atts if isinstance(a, dict)}
-            for a in pc["attachments"]:
+            for a in clean_pc["attachments"]:
                 if not isinstance(a, dict):
                     continue
                 ak = str(a.get("id") or a.get("path") or "")
@@ -1053,6 +1209,7 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
                     seen_att.add(ak)
             target["attachments"] = cur_atts
 
+    merged["owner_seq"] = max(next_seq, int(merged.get("owner_seq") or 1), int(patch.get("owner_seq") or 1))
     merged["comments"] = list(by_uid.values())
     del_uids = set(str(x) for x in merged.get("deleted_comment_uids") or [] if x)
     for du in patch.get("deleted_comment_uids") or []:
@@ -1064,8 +1221,33 @@ def merge_comments_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[D
         if len(merged["comments"]) != before_n:
             added_events += before_n - len(merged["comments"])
         merged["deleted_comment_uids"] = sorted(del_uids)
+
+    del_mark_uids = set(str(x) for x in merged.get("deleted_mark_uids") or [] if x)
+    for dmu in patch.get("deleted_mark_uids") or []:
+        if dmu:
+            del_mark_uids.add(str(dmu))
     if isinstance(patch.get("marks"), list):
-        merged["marks"] = patch["marks"]
+        marks_by_id: Dict[str, Dict[str, Any]] = {}
+        order_ids: List[str] = []
+        for mk in merged.get("marks") or []:
+            if isinstance(mk, dict) and mk.get("id"):
+                mid = str(mk["id"])
+                if mid not in del_mark_uids:
+                    marks_by_id[mid] = mk
+                    order_ids.append(mid)
+        for mk in patch["marks"]:
+            if isinstance(mk, dict) and mk.get("id"):
+                mid = str(mk["id"])
+                if mid in del_mark_uids:
+                    continue
+                if mid not in marks_by_id:
+                    order_ids.append(mid)
+                marks_by_id[mid] = mk
+        merged["marks"] = [marks_by_id[mid] for mid in order_ids if mid in marks_by_id]
+    if del_mark_uids:
+        merged["deleted_mark_uids"] = sorted(del_mark_uids)
+
+    merged["rev"] = int(merged.get("rev") or 0) + 1
     merged["applied_event_uids"] = sorted(applied_set)
     return merged, added_events
 
@@ -1273,10 +1455,12 @@ def render_bundle_view_html(
     paths: Optional[Dict[str, Any]] = None,
     hooks: Optional[BridgeHooks] = None,
     locale: Optional[str] = None,
+    redact: bool = False,
 ) -> Tuple[str, List[str]]:
     """Compile latest 3 versions into a self-contained Inset Rounded-Sheet view.html."""
     eff_hooks = hooks or DefaultBridgeHooks()
     eff_locale = normalize_locale(locale or getattr(eff_hooks, "locale", "en"))
+    eff_blocked = set(getattr(eff_hooks, "extra_blocked_segments", ()) or ())
     tr = get_strings(eff_locale)
     warnings: List[str] = []
     latest_v = int(meta.get("latest") or 1)
@@ -1306,6 +1490,8 @@ def render_bundle_view_html(
             continue
 
         raw_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+        if redact:
+            raw_md = _redact_markdown_source(raw_md)
         pre = preprocess_markdown(raw_md)
         if pre["abridgement_warning"] and vnum == latest_v:
             warnings.append(
@@ -1314,7 +1500,15 @@ def render_bundle_view_html(
         if vnum == latest_v:
             for si in pre.get("strict_issues") or []:
                 warnings.append(f"[WARN] {meta['bundle_id']} v{vnum}: {si}")
-            warnings.extend(_audit_version_images(pre["clean_md"], vdir, str(meta.get("bundle_id") or ""), vnum))
+            warnings.extend(
+                _audit_version_images(
+                    pre["clean_md"],
+                    vdir,
+                    str(meta.get("bundle_id") or ""),
+                    vnum,
+                    blocked_segments=eff_blocked,
+                )
+            )
             if meta.get("status") == "sealed":
                 recorded_decs = comments_obj.get("decisions") or {}
                 unresolved_decs = [d["id"] for d in (pre.get("decisions") or []) if d.get("id") and d["id"] not in recorded_decs]
@@ -1338,6 +1532,7 @@ def render_bundle_view_html(
             version_num=vnum,
             asset_pool=asset_pool,
             qlmd_bin=qlmd_bin,
+            blocked_segments=eff_blocked,
         )
         blocks_ir = extract_blocks_ir(
             raw_md,
@@ -1362,7 +1557,7 @@ def render_bundle_view_html(
             "has_mermaid": has_mermaid,
             "prose_chars": pre["prose_chars"],
             "abridgement_warning": pre["abridgement_warning"],
-            "report_md": raw_md,
+            "report_md": "" if redact else raw_md,
         }
 
     latest_diff: Optional[Dict[str, Any]] = None
@@ -1397,8 +1592,8 @@ def render_bundle_view_html(
             ensure_vendor_mermaid(paths)
         mermaid_script_tag = '  <script defer src="../../_vendor/mermaid.min.js" data-mermaid-vendor="1"></script>\n'
 
-    agents = get_agents()
-    reviewer = get_reviewer()
+    agents = ["agent"] if redact else get_agents()
+    reviewer = "reviewer" if redact else get_reviewer()
     meta_for_bake = json.loads(json.dumps(meta))
     if demo_mode:
         meta_for_bake["workspace_path"] = f"~/projects/{meta_for_bake.get('project', 'demo')}"
@@ -1407,7 +1602,7 @@ def render_bundle_view_html(
     meta_prefix = getattr(eff_hooks, "meta_prefix", "ar") or "ar"
     accepted_schemas = tuple(getattr(eff_hooks, "accepted_patch_schemas", ()) or ())
     patch_schema = accepted_schemas[0] if accepted_schemas else SCHEMA_PATCH
-    inspect_base = eff_hooks.inspect_cmd(str(meta.get("bundle_id") or ""))
+    inspect_base = "" if redact else eff_hooks.inspect_cmd(str(meta.get("bundle_id") or ""))
 
     baked_state = {
         "schema": SCHEMA_COMMENTS,
@@ -1422,8 +1617,10 @@ def render_bundle_view_html(
         "reviewer": reviewer,
         "agents": agents,
         "meta": meta_for_bake,
-        "comments": comments_obj.get("comments") or [],
+        "rev": int(comments_obj.get("rev") or 0),
+        "comments": [_sanitize_comment_record(c) for c in (comments_obj.get("comments") or []) if isinstance(c, dict)],
         "deleted_comment_uids": comments_obj.get("deleted_comment_uids") or [],
+        "deleted_mark_uids": comments_obj.get("deleted_mark_uids") or [],
         "marks": comments_obj.get("marks") or [],
         "decisions": comments_obj.get("decisions") or {},
         "owner_seq": int(comments_obj.get("owner_seq") or 1),
@@ -1452,6 +1649,9 @@ def render_bundle_view_html(
 
     shared_css = _read_asset("shared.css")
     view_js = _read_asset("view.js")
+    tpl_nonce = secrets.token_hex(12)
+    asset_marker = f"__AR_ASSET_POOL_{tpl_nonce}__"
+    baked_marker = f"__AR_BAKED_STATE_{tpl_nonce}__"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="{html_lib.escape(tr["lang"])}">
@@ -1662,14 +1862,14 @@ def render_bundle_view_html(
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="../../catalog.js"></script>
-  <script type="application/json" id="ar-asset-pool">__AR_ASSET_POOL_DATA__</script>
-  <script type="application/json" id="ar-baked-state">__AR_BAKED_STATE_DATA__</script>
+  <script type="application/json" id="ar-asset-pool">{asset_marker}</script>
+  <script type="application/json" id="ar-baked-state">{baked_marker}</script>
   <script>{view_js}</script>
 </body>
 </html>
 """
-    html_doc = _inject_exactly_once(html_doc, "__AR_ASSET_POOL_DATA__", safe_json_for_script(asset_pool))
-    html_doc = _inject_exactly_once(html_doc, "__AR_BAKED_STATE_DATA__", safe_json_for_script(baked_state))
+    html_doc = _inject_exactly_once(html_doc, asset_marker, safe_json_for_script(asset_pool))
+    html_doc = _inject_exactly_once(html_doc, baked_marker, safe_json_for_script(baked_state))
     return html_doc, warnings
 
 
@@ -1814,6 +2014,7 @@ def render_standalone_md_html(
 
     shared_css = _read_asset("shared.css")
     md_editor_js = _read_asset("md_editor.js")
+    md_cfg_marker = f"__AR_MD_CONFIG_{secrets.token_hex(12)}__"
 
     md_html = f"""<!DOCTYPE html>
 <html lang="{html_lib.escape(tr["lang"])}">
@@ -1926,12 +2127,12 @@ def render_standalone_md_html(
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script type="application/json" id="ar-md-config">__AR_MD_CONFIG_DATA__</script>
+  <script type="application/json" id="ar-md-config">{md_cfg_marker}</script>
   <script>{md_editor_js}</script>
 </body>
 </html>
 """
-    return _inject_exactly_once(md_html, "__AR_MD_CONFIG_DATA__", safe_json_for_script(client_cfg))
+    return _inject_exactly_once(md_html, md_cfg_marker, safe_json_for_script(client_cfg))
 
 
 def _build_bundle_catalog_entry(
@@ -2031,6 +2232,21 @@ def _build_sessions_from_bundles(items: List[Dict[str, Any]]) -> List[Dict[str, 
     return sorted(sessions_map.values(), key=lambda x: x["latest_updated_at"], reverse=True)
 
 
+def _shelf_rev_tag(locale: str, meta_prefix: str, window_prefix: str) -> str:
+    h = hashlib.sha256()
+    for part in (
+        _read_asset("shared.css"),
+        _read_asset("shelf.js"),
+        json.dumps(get_all_bundles(), sort_keys=True, ensure_ascii=False),
+        locale,
+        meta_prefix,
+        window_prefix,
+    ):
+        h.update(part.encode("utf-8"))
+        h.update(b"\x00")
+    return f"<!-- ar-shelf-rev:{h.hexdigest()[:12]} -->"
+
+
 def _render_shelf_index_html(
     *,
     locale: str = "en",
@@ -2040,6 +2256,7 @@ def _render_shelf_index_html(
     tr = get_strings(locale)
     shared_css = _read_asset("shared.css")
     shelf_js = _read_asset("shelf.js")
+    rev_tag = _shelf_rev_tag(tr["lang"], meta_prefix, window_prefix)
     shelf_cfg = {
         "locale": tr["lang"],
         "i18n": tr,
@@ -2048,6 +2265,7 @@ def _render_shelf_index_html(
         "bridgeWindowPrefix": window_prefix,
     }
     html_out = f"""<!DOCTYPE html>
+{rev_tag}
 <html lang="{html_lib.escape(tr["lang"])}">
 <head>
   <meta charset="utf-8">
@@ -2203,13 +2421,26 @@ def update_catalog_entry(
             root / "catalog.js",
             f"window.__AGENTS_REPORTS_CATALOG__ = {safe_json_for_script(catalog_obj)};\n",
         )
-        if not (root / "index.html").is_file():
+        index_path = root / "index.html"
+        meta_pfx = getattr(eff_hooks, "meta_prefix", "ar") or "ar"
+        win_pfx = getattr(eff_hooks, "window_prefix", "AR") or "AR"
+        expected_rev = _shelf_rev_tag(get_strings(eff_locale)["lang"], meta_pfx, win_pfx)
+        need_index_write = not index_path.is_file()
+        if not need_index_write:
+            try:
+                with index_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                    head_chunk = fh.read(256)
+                if expected_rev not in head_chunk:
+                    need_index_write = True
+            except OSError:
+                need_index_write = True
+        if need_index_write:
             index_html = _render_shelf_index_html(
                 locale=eff_locale,
-                meta_prefix=getattr(eff_hooks, "meta_prefix", "ar") or "ar",
-                window_prefix=getattr(eff_hooks, "window_prefix", "AR") or "AR",
+                meta_prefix=meta_pfx,
+                window_prefix=win_pfx,
             )
-            atomic_write_text(root / "index.html", index_html)
+            atomic_write_text(index_path, index_html)
         return catalog_obj
 
 
@@ -2428,14 +2659,14 @@ def cmd_publish(
         vdir = bdir / vkey
         (vdir / "assets").mkdir(parents=True, exist_ok=True)
         target_md = vdir / "report.md"
+        eff_blocked = set(getattr(eff_hooks, "extra_blocked_segments", ()) or ())
         if src != target_md:
             atomic_write_text(target_md, raw_md)
-            for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", raw_md):
-                ref = m.group(1).strip()
-                if ref.startswith(("http://", "https://", "data:")):
+            for ref in _iter_markdown_image_refs(raw_md):
+                if ref.startswith(("http://", "https://", "data:", "blob:")):
                     continue
-                src_img = (src.parent / urllib.parse.unquote(ref)).resolve()
-                if src_img.is_file():
+                src_img = _resolve_confined_image(src.parent, ref, blocked_segments=eff_blocked)
+                if src_img is not None:
                     dst_img = vdir / "assets" / src_img.name
                     if src_img != dst_img:
                         shutil.copy2(str(src_img), str(dst_img))
@@ -2746,8 +2977,43 @@ def write_review_patch_md(
     return out_path
 
 
-_REDACT_HOME_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\")
+_REDACT_FILE_URI_RE = re.compile(r"file://[^\s\"'<>`)\]]+", re.IGNORECASE)
+_REDACT_HOME_RE = re.compile(
+    r"(?:/Users/|/home/)[A-Za-z0-9._-]+(?:/|(?=[\s\"'<>`)\],;:]|$))"
+    r"|[A-Za-z]:(?:\\{1,2})Users(?:\\{1,2})[A-Za-z0-9._-]+(?:\\{1,2}|(?=[\s\"'<>`)\],;:]|$))"
+)
+_REDACT_PCT_HOME_RE = re.compile(
+    r"(?:%2[fF](?:Users|home)%2[fF]|%5[cC]Users%5[cC])[A-Za-z0-9._%-]+(?:%2[fF]|%5[cC])?",
+    re.IGNORECASE,
+)
+_REDACT_MAC_TMP_RE = re.compile(r"/private/var/folders/[A-Za-z0-9._/+%-]+")
+_REDACT_VOLUMES_RE = re.compile(r"/Volumes/[A-Za-z0-9._%+ -]+(?:/[^\s\"'<>`)\],;:]*)?")
+_REDACT_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_REDACT_SECRET_RE = re.compile(
+    r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+)
+_REDACT_PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b"
+)
 _EXPORT_SCRIPT_RE = re.compile(r"<script(\b[^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
+
+
+def _redact_string(raw: str) -> str:
+    s = raw or ""
+    s = _REDACT_FILE_URI_RE.sub("[REDACTED_URI]", s)
+    s = _REDACT_PCT_HOME_RE.sub("~%2F", s)
+    s = _REDACT_HOME_RE.sub(lambda m: "~/" if m.group(0).endswith(("/", "\\")) else "~", s)
+    s = _REDACT_MAC_TMP_RE.sub("/tmp/[REDACTED]", s)
+    s = _REDACT_VOLUMES_RE.sub("/Volumes/[REDACTED]", s)
+    s = _REDACT_SECRET_RE.sub("[REDACTED_SECRET]", s)
+    s = _REDACT_PRIVATE_IP_RE.sub("[REDACTED_IP]", s)
+    return s
+
+
+def _redact_markdown_source(raw_md: str) -> str:
+    """Strip HTML comments and redact sensitive paths/secrets before Markdown compilation."""
+    stripped = _REDACT_HTML_COMMENT_RE.sub("", raw_md or "")
+    return _redact_string(stripped)
 
 
 def _build_standalone_csp(html_doc: str) -> str:
@@ -2773,10 +3039,6 @@ def _build_standalone_csp(html_doc: str) -> str:
         "base-uri 'none'; "
         "form-action 'none'"
     )
-
-
-def _redact_string(raw: str) -> str:
-    return _REDACT_HOME_RE.sub("~/", raw or "")
 
 
 def _shift_iso_to_pseudo_utc(ts_str: str) -> str:
@@ -2809,14 +3071,19 @@ def cmd_export_standalone(
     meta_raw = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
     comments_raw = load_comments(bdir, bundle_id)
 
+    orig_project = str(meta_raw.get("project") or bdir.parent.name)
+    proj_date = str(meta_raw.get("date") or bdir.name[:10])
+    proj_slug = str(meta_raw.get("slug") or bdir.name[11:])
+    proj_bid = f"shared/{proj_date}_{proj_slug}" if redact else str(meta_raw.get("bundle_id") or bundle_id)
+
     # Allowlist projection of meta & comments
     meta_proj: Dict[str, Any] = {
         "schema": SCHEMA_META,
-        "bundle_id": str(meta_raw.get("bundle_id") or bundle_id),
-        "project": "shared" if redact else str(meta_raw.get("project") or bdir.parent.name),
+        "bundle_id": proj_bid,
+        "project": "shared" if redact else orig_project,
         "workspace_path": "~/workspace" if redact else str(meta_raw.get("workspace_path") or ""),
-        "date": str(meta_raw.get("date") or bdir.name[:10]),
-        "slug": str(meta_raw.get("slug") or bdir.name[11:]),
+        "date": proj_date,
+        "slug": proj_slug,
         "status": str(meta_raw.get("status") or "reviewing"),
         "latest": int(meta_raw.get("latest") or 1),
         "active_session": (
@@ -2837,11 +3104,17 @@ def cmd_export_standalone(
             "session": meta_proj["active_session"],
         }
 
+    raw_decs = comments_raw.get("decisions") or {}
+    proj_decs = (
+        {str(k): _redact_string(str(v)) for k, v in raw_decs.items()}
+        if redact and isinstance(raw_decs, dict)
+        else dict(raw_decs)
+    )
     comments_proj: Dict[str, Any] = {
         "schema": SCHEMA_COMMENTS,
         "bundle_id": meta_proj["bundle_id"],
         "owner_seq": int(comments_raw.get("owner_seq") or 1),
-        "decisions": dict(comments_raw.get("decisions") or {}),
+        "decisions": proj_decs,
         "comments": [],
         "marks": [],
         "applied_event_uids": [],
@@ -2864,6 +3137,7 @@ def cmd_export_standalone(
                 "short_id": str(c.get("short_id") or ""),
                 "uid": str(c.get("uid") or ""),
                 "block_id": str(c.get("block_id") or "blk-tldr"),
+                "version": int(c.get("version") or 1) if str(c.get("version") or "").isdigit() else 1,
                 "assignee": "agent",
                 "quote": _redact_string(str(c.get("quote") or "")),
                 "events": evs,
@@ -2878,6 +3152,7 @@ def cmd_export_standalone(
         paths=None,
         hooks=DefaultBridgeHooks(),
         locale=eff_locale,
+        redact=bool(redact),
     )
 
     # Strip all external script tags (catalog.js & _vendor/mermaid.min.js) and local asset src refs
@@ -2887,9 +3162,18 @@ def cmd_export_standalone(
 
     if redact:
         html_doc = _redact_string(html_doc)
-        leaked = _REDACT_HOME_RE.search(html_doc)
-        if leaked:
-            return 2, {"ok": False, "error": f"Redaction check failed: residual local path '{leaked.group(0)}'"}
+        for label, rx in (
+            ("local home path", _REDACT_HOME_RE),
+            ("file URI", _REDACT_FILE_URI_RE),
+            ("URL-encoded home path", _REDACT_PCT_HOME_RE),
+            ("macOS private temp path", _REDACT_MAC_TMP_RE),
+            ("macOS mounted volume path", _REDACT_VOLUMES_RE),
+            ("secret token", _REDACT_SECRET_RE),
+            ("private IP", _REDACT_PRIVATE_IP_RE),
+        ):
+            leaked = rx.search(html_doc)
+            if leaked:
+                return 2, {"ok": False, "error": f"Redaction check failed ({label}): residual '{leaked.group(0)}'"}
 
     # Inject strict single-file zero-exfiltration <meta> CSP (with exact SHA-256 script hashes) + referrer policy
     csp_val = _build_standalone_csp(html_doc)

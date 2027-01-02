@@ -665,9 +665,10 @@
     };
     if (isDormant()) return;
     const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ar-live-bus") : null;
+    let isUnloading = false;
     const onBus = (type) => {
       if (type === "shelf_updated" || type === "bundle_updated") {
-        if (!st.q.trim()) window.location.reload();
+        if (!st.q.trim()) { isUnloading = true; window.location.reload(); }
       }
     };
     if (bc) bc.onmessage = (ev) => { if (ev.data && ev.data.type) onBus(ev.data.type); };
@@ -685,12 +686,24 @@
         }
         resolve();
       };
-      es.addEventListener("shelf_updated", () => { onBus("shelf_updated"); if (bc) bc.postMessage({ type: "shelf_updated" }); });
-      es.addEventListener("bundle_updated", () => { onBus("bundle_updated"); if (bc) bc.postMessage({ type: "bundle_updated" }); });
+      const markUnloading = () => { isUnloading = true; done(false); };
+      window.addEventListener("beforeunload", markUnloading, { once: true });
+      window.addEventListener("pagehide", markUnloading, { once: true });
+      const relay = (type, raw) => {
+        let data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch (_) {}
+        if (bc) bc.postMessage({ type, payload: data });
+        onBus(type);
+      };
+      es.addEventListener("ready", (e) => relay("ready", e.data));
+      es.addEventListener("shelf_updated", (e) => relay("shelf_updated", e.data));
+      es.addEventListener("bundle_updated", (e) => relay("bundle_updated", e.data));
       es.addEventListener("idle-shutdown", () => done(true, "idle-shutdown"));
       es.addEventListener("evicted", () => done(false, "evicted"));
-      es.onerror = () => done(true, "idle-shutdown");
-      window.addEventListener("pagehide", () => done(false), { once: true });
+      es.onerror = () => {
+        if (isUnloading) { done(false); return; }
+        done(true, "idle-shutdown");
+      };
     });
     if (navigator.locks && typeof navigator.locks.request === "function") {
       navigator.locks.request("ar-sse-leader", runLeader).catch(() => {});
